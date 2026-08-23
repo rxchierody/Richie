@@ -356,6 +356,53 @@ const StatCard = ({
   );
 };
 
+const safeStorage = {
+  get: (key: string, defaultVal: string = ''): string => {
+    try {
+      if (typeof window === 'undefined') return defaultVal;
+      return window.localStorage.getItem(key) ?? defaultVal;
+    } catch {
+      return defaultVal;
+    }
+  },
+  getJSON: <T,>(key: string, defaultVal: T): T => {
+    try {
+      if (typeof window === 'undefined') return defaultVal;
+      const item = window.localStorage.getItem(key);
+      return item ? JSON.parse(item) : defaultVal;
+    } catch {
+      return defaultVal;
+    }
+  },
+  set: (key: string, val: string) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(key, val);
+      }
+    } catch (e) {
+      console.warn("Storage set failed:", e);
+    }
+  },
+  setJSON: (key: string, val: any) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.setItem(key, JSON.stringify(val));
+      }
+    } catch (e) {
+      console.warn("Storage setJSON failed:", e);
+    }
+  },
+  remove: (key: string) => {
+    try {
+      if (typeof window !== 'undefined') {
+        window.localStorage.removeItem(key);
+      }
+    } catch (e) {
+      console.warn("Storage remove failed:", e);
+    }
+  }
+};
+
 const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
 
 export default function App() {
@@ -394,19 +441,15 @@ export default function App() {
   const [paymentMethodFilter, setPaymentMethodFilter] = useState<PaymentMethod | 'ALL'>('ALL');
   const [userRole, setUserRole] = useState<UserRole>('employee');
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
-  const [currencyCode, setCurrencyCode] = useState(() => localStorage.getItem('rowina_currency') || 'USD');
+  const [currencyCode, setCurrencyCode] = useState(() => safeStorage.get('rowina_currency', 'USD'));
   const f = (amount: number) => formatCurrency(amount, currencyCode);
 
   const [appLockConfig, setAppLockConfig] = useState<{
     type: 'pin' | 'password' | null;
     value: string | null;
-  }>(() => {
-    const saved = localStorage.getItem('rowina_lock_config');
-    return saved ? JSON.parse(saved) : { type: null, value: null };
-  });
+  }>(() => safeStorage.getJSON('rowina_lock_config', { type: null, value: null }));
   const [isAppLocked, setIsAppLocked] = useState(() => {
-    const saved = localStorage.getItem('rowina_lock_config');
-    const config = saved ? JSON.parse(saved) : { type: null, value: null };
+    const config = safeStorage.getJSON('rowina_lock_config', { type: null, value: null });
     return !!config.type;
   });
   const [lockInput, setLockInput] = useState('');
@@ -417,11 +460,11 @@ export default function App() {
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
 
   useEffect(() => {
-    localStorage.setItem('rowina_lock_config', JSON.stringify(appLockConfig));
+    safeStorage.setJSON('rowina_lock_config', appLockConfig);
   }, [appLockConfig]);
 
   useEffect(() => {
-    localStorage.setItem('rowina_currency', currencyCode);
+    safeStorage.set('rowina_currency', currencyCode);
   }, [currencyCode]);
 
   useEffect(() => {
@@ -614,76 +657,62 @@ export default function App() {
   
   // Auth and User Profile Sync
   useEffect(() => {
-    // Failsafe timer: Ensure the app never stays stuck in loading state even if network is slow/offline
-    const fallbackTimer = setTimeout(() => {
-      setIsAuthReady(true);
-    }, 2500);
+    let unsubscribeProfile: (() => void) | null = null;
 
-    const withTimeout = <T,>(promise: Promise<T>, ms = 2000): Promise<T> => {
-      return Promise.race([
-        promise,
-        new Promise<T>((_, reject) => setTimeout(() => reject(new Error('timeout')), ms))
-      ]);
-    };
-
-    const unsubscribe = onAuthStateChanged(auth, async (currentUser) => {
+    const unsubscribeAuth = onAuthStateChanged(auth, async (currentUser) => {
       try {
-        clearTimeout(fallbackTimer);
         setUser(currentUser);
+        setIsAuthReady(true);
+
+        if (unsubscribeProfile) {
+          unsubscribeProfile();
+          unsubscribeProfile = null;
+        }
+
         if (currentUser) {
-          // Sync user profile/role
+          const isOwnerAdmin = currentUser.email?.toLowerCase() === 'richielwondo434@gmail.com';
           const userDocRef = doc(db, 'users', currentUser.uid);
           const emailDocRef = doc(db, 'users', currentUser.email?.toLowerCase() || 'unknown');
-          
-          try {
-            const userDoc = await withTimeout(getDoc(userDocRef), 2000);
-            const isOwnerAdmin = currentUser.email?.toLowerCase() === 'richielwondo434@gmail.com';
-            
+
+          // Set default baseline role immediately so UI is responsive
+          const initialRole: UserRole = isOwnerAdmin ? 'executive' : 'executive';
+          setUserRole(initialRole);
+
+          // Real-time synchronization of user profile without blocking timeouts
+          unsubscribeProfile = onSnapshot(userDocRef, async (userDoc) => {
             if (userDoc.exists()) {
               const data = userDoc.data() as UserProfile;
               const effectiveRole = isOwnerAdmin ? 'executive' : data.role;
               setUserProfile({ ...data, role: effectiveRole, id: userDoc.id });
               setUserRole(effectiveRole);
               if (isOwnerAdmin && data.role !== 'executive') {
-                updateDoc(userDocRef, { role: 'executive' }).catch(err => console.error("Failed to update admin role:", err));
+                updateDoc(userDocRef, { role: 'executive' }).catch(err => console.warn("Failed to update admin role:", err));
               }
-              // Direct employees to a useful non-restricted tab if they are on an executive-only tab
               if (effectiveRole === 'employee' && activeTab === 'portfolio') {
                 setActiveTab('sales');
               }
             } else {
-              // Check if there's a pre-authorized role by email
+              // Check if pre-authorized email configuration exists
               let emailDocData: UserProfile | null = null;
               try {
-                const emailDoc = await withTimeout(getDoc(emailDocRef), 1500);
+                const emailDoc = await getDoc(emailDocRef);
                 if (emailDoc.exists()) {
                   emailDocData = emailDoc.data() as UserProfile;
                 }
-              } catch (e) {
-                console.warn("Email-based profile check failed (expected for new users):", e);
+              } catch {
+                // Email pre-auth doc check is optional
               }
 
-              let role: UserRole = isOwnerAdmin ? 'executive' : 'executive'; // Default to executive for account creators
-              let displayName = currentUser.displayName || '';
-              let assignedStoreIds: string[] = [];
-              let ownerId: string | undefined = undefined;
-              let tempPassword: string | undefined = undefined;
+              const role: UserRole = isOwnerAdmin ? 'executive' : (emailDocData?.role || 'executive');
+              const displayName = emailDocData?.displayName || currentUser.displayName || '';
+              const assignedStoreIds = emailDocData?.assignedStoreIds || [];
+              const ownerId = emailDocData?.ownerId;
+              const tempPassword = emailDocData?.tempPassword;
 
               if (emailDocData) {
-                role = isOwnerAdmin ? 'executive' : emailDocData.role;
-                displayName = emailDocData.displayName || displayName;
-                assignedStoreIds = emailDocData.assignedStoreIds || [];
-                ownerId = emailDocData.ownerId;
-                tempPassword = emailDocData.tempPassword;
-                // Delete the temporary email-based doc
-                try {
-                  await deleteDoc(emailDocRef);
-                } catch (e) {
-                  console.error("Failed to delete temp email doc:", e);
-                }
+                deleteDoc(emailDocRef).catch(() => {});
               }
 
-              // Create the permanent UID-based doc
               const newProfile: UserProfile = {
                 id: currentUser.uid,
                 email: currentUser.email || '',
@@ -694,28 +723,28 @@ export default function App() {
                 tempPassword: tempPassword,
                 notificationsEnabled: true
               };
-              await setDoc(userDocRef, newProfile).catch(err => console.warn("Failed to set initial user doc:", err));
+
+              await setDoc(userDocRef, newProfile).catch(err => console.warn("Failed to create initial user profile:", err));
               setUserProfile(newProfile);
               setUserRole(role);
             }
-          } catch (error) {
-            console.error("Profile sync error (proceeding with defaults):", error);
-            setUserRole('executive');
-          }
+          }, (error) => {
+            console.warn("User profile realtime sync warning:", error);
+          });
         } else {
           setUserRole('employee');
           setUserProfile(null);
         }
       } catch (globalAuthError) {
-        console.error("Global auth error:", globalAuthError);
+        console.warn("Global auth error:", globalAuthError);
       } finally {
         setIsAuthReady(true);
       }
     });
 
     return () => {
-      clearTimeout(fallbackTimer);
-      unsubscribe();
+      if (unsubscribeProfile) unsubscribeProfile();
+      unsubscribeAuth();
     };
   }, []);
 
@@ -2710,7 +2739,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
   };
 
   const handleForgotLock = () => {
-    localStorage.removeItem('rowina_lock_config');
+    safeStorage.remove('rowina_lock_config');
     setAppLockConfig({ type: null, value: null });
     setIsAppLocked(false);
     handleLogout();
