@@ -48,7 +48,8 @@ import {
   RefreshCw,
   BellOff,
   Volume2,
-  VolumeX
+  VolumeX,
+  Upload
 } from 'lucide-react';
 import { GoogleGenAI } from "@google/genai";
 import jsPDF from 'jspdf';
@@ -67,7 +68,10 @@ import {
   PieChart,
   Pie,
   AreaChart,
-  Area
+  Area,
+  LineChart,
+  Line,
+  ReferenceLine
 } from 'recharts';
 import { 
   format, 
@@ -91,6 +95,8 @@ import {
 import { Product, Sale, Expense, ExpenseCategory, PaymentMethod, AlertRule, TriggeredAlert, AlertType, Restock, UserRole, Client, ClientTransaction, Store, UserProfile, Quotation, Invoice, DocumentItem } from './types';
 import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES } from './lib/utils';
 import { auth, db } from './firebase';
+import CsvStockImportModal from './components/CsvStockImportModal';
+import { CsvPreviewRow } from './lib/csvStockImport';
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
@@ -403,12 +409,25 @@ const safeStorage = {
   }
 };
 
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY! });
+const getGeminiApiKey = (): string => {
+  try {
+    const viteEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
+    const fromVite = viteEnv?.VITE_GEMINI_API_KEY || viteEnv?.VITE_API_KEY || '';
+    const fromProcess =
+      typeof process !== 'undefined' && process.env
+        ? process.env.GEMINI_API_KEY || process.env.API_KEY || ''
+        : '';
+    return String(fromVite || fromProcess || '').trim();
+  } catch {
+    return '';
+  }
+};
 
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
   const [globalError, setGlobalError] = useState<string | null>(null);
+  const [globalSuccess, setGlobalSuccess] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
   const [authMode, setAuthMode] = useState<'login' | 'signup'>('login');
   const [authMethod, setAuthMethod] = useState<'email' | 'phone'>('email');
@@ -502,6 +521,7 @@ export default function App() {
   });
 
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
+  const [isCsvImportModalOpen, setIsCsvImportModalOpen] = useState(false);
   const [isSaleModalOpen, setIsSaleModalOpen] = useState(false);
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
@@ -574,6 +594,13 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [globalError]);
+
+  useEffect(() => {
+    if (globalSuccess) {
+      const timer = setTimeout(() => setGlobalSuccess(null), 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [globalSuccess]);
   const [clientsSearch, setClientsSearch] = useState('');
   const [staffSearch, setStaffSearch] = useState('');
   const [alertsSearch, setAlertsSearch] = useState('');
@@ -1132,6 +1159,12 @@ export default function App() {
   // Handlers
   const generateAiStockInsights = async () => {
     if (isGeneratingAi) return;
+    const apiKey = getGeminiApiKey();
+    if (!apiKey) {
+      setGlobalError("AI insights require GEMINI_API_KEY or VITE_GEMINI_API_KEY in environment settings.");
+      return;
+    }
+
     const lowStockProducts = products.filter(p => (p.lowStockThreshold !== undefined && p.stockQuantity <= p.lowStockThreshold) || p.stockQuantity <= 5);
     if (lowStockProducts.length === 0) {
       setGlobalError("Inventory healthy. No critical low stock detected.");
@@ -1140,6 +1173,7 @@ export default function App() {
 
     setIsGeneratingAi(true);
     try {
+      const ai = new GoogleGenAI({ apiKey });
       const productSummary = lowStockProducts.map(p => `- ${p.name}: ${p.stockQuantity} ${p.unit} remaining (Threshold: ${p.lowStockThreshold || 5}). Category: ${p.category}`).join('\n');
       
       const prompt = `You are "Rowina AI", a strategic retail analyst. Analyze the following low stock inventory for a business:
@@ -1234,6 +1268,142 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       const msg = err instanceof Error ? err.message : "Failed to save product";
       setGlobalError(msg);
       handleFirestoreError(err, editingProduct ? OperationType.UPDATE : OperationType.CREATE, 'products');
+    } finally {
+      setIsSubmitting(false);
+    }
+  };
+
+  const handleImportCsvStock = async (rows: CsvPreviewRow[], targetStoreId: string) => {
+    if (isSubmitting) return;
+    setIsSubmitting(true);
+    setGlobalError(null);
+    setGlobalSuccess(null);
+    try {
+      const ownerId = userProfile?.ownerId || user?.uid;
+      if (!ownerId) throw new Error("User identity not verified.");
+      if (!targetStoreId) throw new Error("Please select or create a store first.");
+
+      const todayStr = format(new Date(), 'yyyy-MM-dd');
+      const createsByKey = new Map<string, {
+        name: string;
+        category: string;
+        unit: string;
+        stockQuantity: number;
+        buyingPrice: number;
+        sellingPrice: number;
+        lowStockThreshold: number;
+      }>();
+      const updatesByProductId = new Map<string, {
+        product: Product;
+        addedQuantity: number;
+        buyingPrice: number;
+        sellingPrice?: number;
+      }>();
+      const restockEntries: Array<{ productId: string; quantity: number; unitCost: number }> = [];
+
+      for (const row of rows) {
+        const key = row.name.trim().toLowerCase();
+        if (row.action === 'create') {
+          createsByKey.set(key, {
+            name: row.name.trim().slice(0, 100),
+            category: (row.category || 'General').slice(0, 50),
+            unit: (row.unit || 'pcs').slice(0, 20),
+            stockQuantity: row.quantity,
+            buyingPrice: row.buyingPrice,
+            sellingPrice: row.sellingPrice,
+            lowStockThreshold: row.lowStockThreshold
+          });
+        } else if (row.action === 'restock') {
+          if (row.matchedProduct) {
+            const existing = updatesByProductId.get(row.matchedProduct.id);
+            if (existing) {
+              existing.addedQuantity += row.quantity;
+              existing.buyingPrice = row.buyingPrice;
+              if (!row.sellingPriceAuto) {
+                existing.sellingPrice = row.sellingPrice;
+              }
+            } else {
+              updatesByProductId.set(row.matchedProduct.id, {
+                product: row.matchedProduct,
+                addedQuantity: row.quantity,
+                buyingPrice: row.buyingPrice,
+                sellingPrice: row.sellingPriceAuto ? undefined : row.sellingPrice
+              });
+            }
+            if (row.quantity > 0) {
+              restockEntries.push({
+                productId: row.matchedProduct.id,
+                quantity: row.quantity,
+                unitCost: row.buyingPrice
+              });
+            }
+          } else if (createsByKey.has(key)) {
+            const pending = createsByKey.get(key)!;
+            pending.stockQuantity += row.quantity;
+            pending.buyingPrice = row.buyingPrice;
+            if (!row.sellingPriceAuto) {
+              pending.sellingPrice = row.sellingPrice;
+            }
+          }
+        }
+      }
+
+      const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+
+      for (const item of createsByKey.values()) {
+        const newDocRef = doc(collection(db, 'products'));
+        ops.push((batch) =>
+          batch.set(newDocRef, {
+            userId: ownerId,
+            storeId: targetStoreId,
+            ...item
+          })
+        );
+      }
+
+      for (const entry of updatesByProductId.values()) {
+        const prodRef = doc(db, 'products', entry.product.id);
+        const updatePayload: Record<string, any> = {
+          stockQuantity: entry.product.stockQuantity + entry.addedQuantity,
+          buyingPrice: entry.buyingPrice
+        };
+        if (entry.sellingPrice !== undefined) {
+          updatePayload.sellingPrice = entry.sellingPrice;
+        }
+        ops.push((batch) => batch.update(prodRef, updatePayload));
+      }
+
+      for (const entry of restockEntries) {
+        const restockRef = doc(collection(db, 'restocks'));
+        ops.push((batch) =>
+          batch.set(restockRef, {
+            userId: ownerId,
+            storeId: targetStoreId,
+            date: todayStr,
+            productId: entry.productId,
+            quantity: entry.quantity,
+            unitCost: entry.unitCost
+          })
+        );
+      }
+
+      if (ops.length === 0) {
+        throw new Error("No valid stock changes to import.");
+      }
+
+      for (let i = 0; i < ops.length; i += 400) {
+        const chunk = ops.slice(i, i + 400);
+        const batch = writeBatch(db);
+        chunk.forEach((op) => op(batch));
+        await withTimeout(batch.commit(), 15000, "CSV import timed out. Please try again.");
+      }
+
+      setGlobalSuccess(`Imported ${createsByKey.size} new and restocked ${updatesByProductId.size} existing items.`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to import CSV stock";
+      setGlobalError(msg);
+      handleFirestoreError(err, OperationType.CREATE, 'products');
+      throw err;
     } finally {
       setIsSubmitting(false);
     }
@@ -1936,12 +2106,17 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email: user.email })
       });
+      const contentType = response.headers.get('content-type') || '';
+      if (!response.ok || !contentType.includes('application/json')) {
+        throw new Error("2FA backend endpoint is unavailable on static hosting.");
+      }
       const data = await response.json();
       setOtpQrCode(data.qrCodeUrl);
       setOtpSecretRaw(data.encryptedSecret);
       setOtpSetupStep('QR');
     } catch (err) {
       console.error("OTP Setup Failed:", err);
+      setGlobalError(err instanceof Error ? err.message : "2FA setup unavailable.");
     } finally {
       setIsLoggingIn(false);
     }
@@ -1957,6 +2132,10 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ token: otpToken, encryptedSecret: otpSecretRaw })
       });
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error("2FA verification server unavailable.");
+      }
       const data = await response.json();
       if (data.success) {
         await updateDoc(doc(db, 'users', user.uid), {
@@ -2616,6 +2795,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         body: JSON.stringify({ token: otpToken, encryptedSecret })
       });
 
+      const contentType = response.headers.get('content-type') || '';
+      if (!contentType.includes('application/json')) {
+        throw new Error("2FA verification endpoint unavailable.");
+      }
+
       const data = await response.json();
       if (data.success) {
         setShowAuthScreen(false);
@@ -3091,6 +3275,24 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             </div>
           </motion.div>
         )}
+        {globalSuccess && (
+          <motion.div 
+            initial={{ opacity: 0, y: -50 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -50 }}
+            className="fixed top-6 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md px-6"
+          >
+            <div className="bg-emerald-500 text-black p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-emerald-400">
+              <div className="flex items-center gap-3">
+                <CheckCircle2 size={18} />
+                <p className="text-[10px] rowina-mono font-bold uppercase tracking-widest">{globalSuccess}</p>
+              </div>
+              <button onClick={() => setGlobalSuccess(null)} className="p-1 hover:bg-black/10 rounded-lg transition-all">
+                <X size={14} />
+              </button>
+            </div>
+          </motion.div>
+        )}
       </AnimatePresence>
       {/* PWA Install Button */}
       {(showInstallButton || (isIOS && !isStandalone)) && (
@@ -3560,16 +3762,22 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           >
             {!selectedProductId ? (
               <>
-                <div className="flex justify-between items-center mb-6">
+                <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
                   <h2 className="text-2xl font-bold rowina-title">Stock Store</h2>
-                  <div className="flex items-center gap-3">
+                  <div className="flex items-center gap-2 sm:gap-3">
+                    <button 
+                      onClick={() => requireAuth(() => setIsCsvImportModalOpen(true))}
+                      className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 sm:px-4 py-2 rounded-full hover:bg-rowina-blue/10 transition-all flex items-center gap-2"
+                    >
+                      <Upload size={14} /> IMPORT CSV
+                    </button>
                     <button 
                       onClick={() => requireAuth(() => {
                         setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: 0, unitCost: 0 });
                         setModalSearch('');
                         setIsRestockModalOpen(true);
                       })}
-                      className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2"
+                      className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-3 sm:px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2"
                     >
                       <Package size={14} /> RESTOCK
                     </button>
@@ -3683,6 +3891,10 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                   }, 0);
 
                   // Calculate 30-day profit margin trend data
+                  const defaultMargin = product.sellingPrice > 0 
+                    ? round(((product.sellingPrice - product.buyingPrice) / product.sellingPrice) * 100) 
+                    : 0;
+
                   const last30DaysTrend = Array.from({ length: 30 }).map((_, i) => {
                     const d = subDays(new Date(), 29 - i);
                     const dateStr = format(d, 'yyyy-MM-dd');
@@ -3690,19 +3902,21 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     const dayRevenue = daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0);
                     const dayCost = daySales.reduce((acc, s) => acc + (s.quantity * (s.buyingPrice ?? product.buyingPrice)), 0);
                     const dayProfit = dayRevenue - dayCost;
-                    const defaultMargin = product.sellingPrice > 0 
-                      ? round(((product.sellingPrice - product.buyingPrice) / product.sellingPrice) * 100) 
-                      : 0;
+                    const unitsSold = daySales.reduce((acc, s) => acc + s.quantity, 0);
                     const margin = dayRevenue > 0 ? round((dayProfit / dayRevenue) * 100) : defaultMargin;
 
                     return {
                       date: format(d, 'MMM dd'),
-                      margin: margin,
+                      fullDate: format(d, 'MMM dd, yyyy'),
+                      margin,
                       profit: round(dayProfit),
+                      revenue: round(dayRevenue),
+                      unitsSold,
                       hasSales: daySales.length > 0
                     };
                   });
 
+                  const salesDaysCount = last30DaysTrend.filter(d => d.hasSales).length;
                   const avgMargin = last30DaysTrend.length > 0
                     ? round(last30DaysTrend.reduce((acc, curr) => acc + curr.margin, 0) / last30DaysTrend.length)
                     : 0;
@@ -3793,6 +4007,108 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           <p className="text-lg sm:text-xl font-bold text-rowina-blue break-all">{f(product.sellingPrice)}</p>
                         </div>
                       </div>
+
+                      {userRole === 'executive' && (
+                        <div className="bg-rowina-gray p-5 sm:p-6 rounded-3xl border border-zinc-800 space-y-5">
+                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div>
+                              <h3 className="rowina-mono text-xs font-bold text-zinc-400 uppercase tracking-widest">
+                                30-Day Profit Margin Trend
+                              </h3>
+                              <p className="rowina-mono text-[10px] text-zinc-500 mt-1">
+                                CATALOG BASELINE: {defaultMargin}% • {salesDaysCount} ACTIVE SALES {salesDaysCount === 1 ? 'DAY' : 'DAYS'}
+                              </p>
+                            </div>
+                            <div className="flex items-center gap-3 bg-rowina-black/70 border border-zinc-800 px-3.5 py-2 rounded-2xl self-start sm:self-auto">
+                              <span className="rowina-mono text-[9px] text-zinc-500 uppercase">30D Avg Margin</span>
+                              <span className={cn(
+                                "rowina-mono text-sm font-bold",
+                                avgMargin >= 0 ? "text-emerald-400" : "text-rose-400"
+                              )}>
+                                {avgMargin}%
+                              </span>
+                            </div>
+                          </div>
+
+                          <div className="h-60 sm:h-64 w-full">
+                            <ResponsiveContainer width="100%" height="100%">
+                              <LineChart data={last30DaysTrend} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
+                                <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                                <XAxis
+                                  dataKey="date"
+                                  stroke="#71717a"
+                                  fontSize={10}
+                                  tickLine={false}
+                                  axisLine={false}
+                                  minTickGap={24}
+                                />
+                                <YAxis
+                                  stroke="#71717a"
+                                  fontSize={10}
+                                  tickLine={false}
+                                  axisLine={false}
+                                  tickFormatter={(val) => `${val}%`}
+                                  domain={['auto', 'auto']}
+                                />
+                                <ReferenceLine y={defaultMargin} stroke="#3f3f46" strokeDasharray="4 4" />
+                                <Tooltip
+                                  content={({ active, payload }) => {
+                                    if (active && payload && payload.length) {
+                                      const data = payload[0].payload;
+                                      return (
+                                        <div className="bg-zinc-950 border border-zinc-800 px-3 py-2 rounded-xl text-[10px] rowina-mono shadow-2xl space-y-1">
+                                          <p className="text-zinc-400 font-bold">{data.fullDate}</p>
+                                          <p className={cn("font-bold text-xs", data.margin >= 0 ? "text-emerald-400" : "text-rose-400")}>
+                                            {data.margin}% Profit Margin
+                                          </p>
+                                          {data.hasSales ? (
+                                            <div className="pt-1 border-t border-zinc-800/80 space-y-0.5 text-zinc-300">
+                                              <p>Units Sold: {data.unitsSold} {product.unit}</p>
+                                              <p>Revenue: {f(data.revenue)}</p>
+                                              <p className={data.profit >= 0 ? "text-emerald-400" : "text-rose-400"}>
+                                                Profit: {f(data.profit)}
+                                              </p>
+                                            </div>
+                                          ) : (
+                                            <p className="text-zinc-500">No sales (baseline margin)</p>
+                                          )}
+                                        </div>
+                                      );
+                                    }
+                                    return null;
+                                  }}
+                                />
+                                <Line
+                                  type="monotone"
+                                  dataKey="margin"
+                                  name="Profit Margin (%)"
+                                  stroke="#10b981"
+                                  strokeWidth={2.5}
+                                  dot={(dotProps: any) => {
+                                    const { cx, cy, payload, index } = dotProps;
+                                    if (!payload?.hasSales || cx === undefined || cy === undefined) {
+                                      return <g key={`empty-${index}`} />;
+                                    }
+                                    return (
+                                      <circle
+                                        key={`dot-${index}`}
+                                        cx={cx}
+                                        cy={cy}
+                                        r={4}
+                                        fill={payload.margin >= 0 ? '#10b981' : '#f43f5e'}
+                                        stroke="#050505"
+                                        strokeWidth={2}
+                                      />
+                                    );
+                                  }}
+                                  activeDot={{ r: 5, fill: '#10b981', stroke: '#050505', strokeWidth: 2 }}
+                                  isAnimationActive={true}
+                                />
+                              </LineChart>
+                            </ResponsiveContainer>
+                          </div>
+                        </div>
+                      )}
 
                       <div className="space-y-4">
                         <h3 className="rowina-mono text-xs font-bold text-zinc-500 uppercase tracking-widest">Sales History</h3>
@@ -6473,6 +6789,21 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           </div>
         )}
       </AnimatePresence>
+
+      {/* CSV Stock Import Modal */}
+      <CsvStockImportModal
+        isOpen={isCsvImportModalOpen}
+        onClose={() => setIsCsvImportModalOpen(false)}
+        stores={stores}
+        selectedStoreId={selectedStoreId}
+        products={products}
+        userRole={userRole}
+        assignedStoreIds={userProfile?.assignedStoreIds}
+        f={f}
+        isSubmitting={isSubmitting}
+        onImport={handleImportCsvStock}
+      />
+
       {/* Confirmation Modal */}
       <AnimatePresence>
         {confirmModal.isOpen && (
