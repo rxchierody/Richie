@@ -104,6 +104,7 @@ import CsvStockImportModal from './components/CsvStockImportModal';
 import { CsvPreviewRow } from './lib/csvStockImport';
 import QrScannerModal, { QrScanActionMode } from './components/QrScannerModal';
 import ProductQrLabelCard from './components/ProductQrLabelCard';
+import QrLabelSheetModal from './components/QrLabelSheetModal';
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
@@ -418,6 +419,123 @@ const safeStorage = {
   }
 };
 
+const VALID_TABS: Tab[] = [
+  'portfolio',
+  'history',
+  'store',
+  'clients',
+  'calendar',
+  'documents',
+  'reports',
+  'alerts',
+  'staff',
+  'stores',
+  'security',
+  'help',
+  'subscription'
+];
+
+interface CachedAccountSnapshot {
+  stores?: Store[];
+  products?: Product[];
+  sales?: Sale[];
+  expenses?: Expense[];
+  restocks?: Restock[];
+  clients?: Client[];
+  clientTransactions?: ClientTransaction[];
+  quotations?: Quotation[];
+  invoices?: Invoice[];
+  alerts?: AlertRule[];
+  triggeredAlerts?: TriggeredAlert[];
+  dailyGoals?: DailySalesGoal[];
+  staff?: UserProfile[];
+  userProfile?: UserProfile | null;
+  updatedAt?: string;
+}
+
+const getDefaultProductForm = (): Partial<Product> => ({
+  name: '',
+  category: 'General',
+  unit: 'pcs',
+  stockQuantity: undefined,
+  buyingPrice: undefined,
+  sellingPrice: undefined,
+  lowStockThreshold: 5
+});
+
+const getDefaultSaleForm = (): Partial<Sale> => ({
+  date: format(new Date(), 'yyyy-MM-dd'),
+  productId: '',
+  quantity: undefined,
+  discount: undefined,
+  paymentMethod: 'Cash'
+});
+
+const getDefaultExpenseForm = (): Partial<Expense> => ({
+  date: format(new Date(), 'yyyy-MM-dd'),
+  description: '',
+  category: 'Other',
+  amount: undefined
+});
+
+const getDefaultRestockForm = (): Partial<Restock> => ({
+  date: format(new Date(), 'yyyy-MM-dd'),
+  productId: '',
+  quantity: undefined,
+  unitCost: undefined
+});
+
+const getDefaultClientForm = (): Partial<Client> => ({
+  name: '',
+  phone: '',
+  totalDebt: undefined
+});
+
+const getDefaultClientTransactionForm = (): Partial<ClientTransaction> => ({
+  date: format(new Date(), 'yyyy-MM-dd'),
+  type: 'CREDIT',
+  amount: undefined,
+  description: '',
+  clientId: ''
+});
+
+const getDefaultQuotationForm = (): Partial<Quotation> => ({
+  clientName: '',
+  date: format(new Date(), 'yyyy-MM-dd'),
+  items: [],
+  status: 'Draft',
+  totalAmount: 0
+});
+
+const getDefaultInvoiceForm = (): Partial<Invoice> => ({
+  clientName: '',
+  date: format(new Date(), 'yyyy-MM-dd'),
+  items: [],
+  status: 'Pending',
+  totalAmount: 0,
+  paidAmount: 0
+});
+
+const getDefaultAlertForm = (): Partial<AlertRule> => ({
+  name: '',
+  type: 'LOW_STOCK',
+  threshold: undefined,
+  isActive: true
+});
+
+const getDefaultStaffForm = (): { email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string } => ({
+  email: '',
+  role: 'employee',
+  displayName: '',
+  assignedStoreIds: [],
+  tempPassword: ''
+});
+
+const getDefaultStoreForm = (): Partial<Store> => ({
+  name: '',
+  location: ''
+});
+
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
@@ -440,21 +558,49 @@ export default function App() {
   const [linkPasswordStatus, setLinkPasswordStatus] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
   const [isLinkingPassword, setIsLinkingPassword] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<Tab>('portfolio');
+  const initialCachedUid = safeStorage.get('rowina_last_uid', '');
+  const initialCache: CachedAccountSnapshot = initialCachedUid
+    ? safeStorage.getJSON<CachedAccountSnapshot>(`rowina_backup_cache_${initialCachedUid}`, {})
+    : {};
+
+  const [activeTab, setActiveTab] = useState<Tab>(() => {
+    const saved = safeStorage.get('rowina_active_tab', 'portfolio') as Tab;
+    return VALID_TABS.includes(saved) ? saved : 'portfolio';
+  });
   const [selectedPlan, setSelectedPlan] = useState<string | null>(null);
-  const [billingCycle, setBillingCycle] = useState<'1' | '3' | '6' | '12'>('1');
-  const [documentSubTab, setDocumentSubTab] = useState<'RECEIPTS' | 'INVOICES' | 'QUOTATIONS'>('RECEIPTS');
-  const [timePeriod, setTimePeriod] = useState<TimePeriod>('daily');
-  const [paymentMethodFilter, setPaymentMethodFilter] = useState<PaymentMethod | 'ALL'>('ALL');
-  const [userRole, setUserRole] = useState<UserRole>('employee');
-  const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
+  const [billingCycle, setBillingCycle] = useState<'1' | '3' | '6' | '12'>(() => {
+    const saved = safeStorage.get('rowina_billing_cycle', '1');
+    return saved === '3' || saved === '6' || saved === '12' ? saved : '1';
+  });
+  const [documentSubTab, setDocumentSubTab] = useState<'RECEIPTS' | 'INVOICES' | 'QUOTATIONS'>(() => {
+    const saved = safeStorage.get('rowina_doc_subtab', 'RECEIPTS');
+    return saved === 'INVOICES' || saved === 'QUOTATIONS' ? saved : 'RECEIPTS';
+  });
+  const [timePeriod, setTimePeriod] = useState<TimePeriod>(() => {
+    const saved = safeStorage.get('rowina_time_period', 'daily');
+    return saved === 'weekly' || saved === 'monthly' || saved === 'yearly' ? saved : 'daily';
+  });
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState<PaymentMethod | 'ALL'>(() => {
+    const saved = safeStorage.get('rowina_payment_filter', 'ALL');
+    const allowed: Array<PaymentMethod | 'ALL'> = ['ALL', 'Cash', 'Credit', 'Mobile Money Transfer', 'Cheque', 'Bank'];
+    return allowed.includes(saved as PaymentMethod | 'ALL') ? (saved as PaymentMethod | 'ALL') : 'ALL';
+  });
+  const [userProfile, setUserProfile] = useState<UserProfile | null>(() => initialCache.userProfile ?? null);
+  const [userRole, setUserRole] = useState<UserRole>(() => initialCache.userProfile?.role || 'employee');
   const [currencyCode, setCurrencyCode] = useState(() => safeStorage.get('rowina_currency', 'USD'));
   const [dailySalesGoal, setDailySalesGoal] = useState<string>(() => safeStorage.get('rowina_daily_sales_goal', ''));
-  const [dailyGoals, setDailyGoals] = useState<DailySalesGoal[]>(() => safeStorage.getJSON('rowina_daily_sales_goals', []));
+  const [dailyGoals, setDailyGoals] = useState<DailySalesGoal[]>(() => {
+    const localGoals = safeStorage.getJSON<DailySalesGoal[]>('rowina_daily_sales_goals', []);
+    if (localGoals.length > 0) return localGoals;
+    return Array.isArray(initialCache.dailyGoals) ? initialCache.dailyGoals : [];
+  });
   const [calendarGoalInput, setCalendarGoalInput] = useState<string>('');
   const [isSavingGoal, setIsSavingGoal] = useState(false);
-  const [historyDate, setHistoryDate] = useState<string>(() => format(new Date(), 'yyyy-MM-dd'));
-  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'ACTIVITY' | 'DOCUMENTS'>('ALL');
+  const [historyDate, setHistoryDate] = useState<string>(() => safeStorage.get('rowina_history_date', format(new Date(), 'yyyy-MM-dd')));
+  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'ACTIVITY' | 'DOCUMENTS'>(() => {
+    const saved = safeStorage.get('rowina_history_filter', 'ALL');
+    return saved === 'ACTIVITY' || saved === 'DOCUMENTS' ? saved : 'ALL';
+  });
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = safeStorage.get('rowina_theme', 'dark');
     return saved === 'light' ? 'light' : 'dark';
@@ -474,8 +620,15 @@ export default function App() {
   const [lockError, setLockError] = useState<string | null>(null);
 
   // AI Insights State
-  const [aiInsights, setAiInsights] = useState<{ id: string; text: string; type: 'stock' | 'sales' | 'general'; timestamp: string }[]>([]);
+  const [aiInsights, setAiInsights] = useState<{ id: string; text: string; type: 'stock' | 'sales' | 'general'; timestamp: string }[]>(() =>
+    safeStorage.getJSON('rowina_ai_insights', [])
+  );
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
+  const [lastBackupAt, setLastBackupAt] = useState<string>(() => safeStorage.get('rowina_last_backup_at', ''));
+  const [lastAutoSaveAt, setLastAutoSaveAt] = useState<string>(() => safeStorage.get('rowina_last_autosave_at', initialCache.updatedAt || ''));
+  const [isRestoringBackup, setIsRestoringBackup] = useState(false);
+  const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const wasAuthenticatedRef = React.useRef<boolean>(false);
 
   useEffect(() => {
     safeStorage.setJSON('rowina_lock_config', appLockConfig);
@@ -488,6 +641,38 @@ export default function App() {
   useEffect(() => {
     safeStorage.set('rowina_daily_sales_goal', dailySalesGoal);
   }, [dailySalesGoal]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_active_tab', activeTab);
+  }, [activeTab]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_billing_cycle', billingCycle);
+  }, [billingCycle]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_doc_subtab', documentSubTab);
+  }, [documentSubTab]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_time_period', timePeriod);
+  }, [timePeriod]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_payment_filter', paymentMethodFilter);
+  }, [paymentMethodFilter]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_history_date', historyDate);
+  }, [historyDate]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_history_filter', historyFilter);
+  }, [historyFilter]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_ai_insights', aiInsights);
+  }, [aiInsights]);
 
   useEffect(() => {
     safeStorage.set('rowina_theme', theme);
@@ -511,18 +696,18 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [appLockConfig.type]);
 
-  const [stores, setStores] = useState<Store[]>([]);
-  const [selectedStoreId, setSelectedStoreId] = useState<string | 'ALL'>('ALL');
-  const [products, setProducts] = useState<Product[]>([]);
-  const [sales, setSales] = useState<Sale[]>([]);
-  const [expenses, setExpenses] = useState<Expense[]>([]);
-  const [restocks, setRestocks] = useState<Restock[]>([]);
-  const [clients, setClients] = useState<Client[]>([]);
-  const [clientTransactions, setClientTransactions] = useState<ClientTransaction[]>([]);
-  const [quotations, setQuotations] = useState<Quotation[]>([]);
-  const [invoices, setInvoices] = useState<Invoice[]>([]);
-  const [alerts, setAlerts] = useState<AlertRule[]>([]);
-  const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>([]);
+  const [stores, setStores] = useState<Store[]>(() => (Array.isArray(initialCache.stores) ? initialCache.stores : []));
+  const [selectedStoreId, setSelectedStoreId] = useState<string | 'ALL'>(() => safeStorage.get('rowina_selected_store_id', 'ALL') || 'ALL');
+  const [products, setProducts] = useState<Product[]>(() => (Array.isArray(initialCache.products) ? initialCache.products : []));
+  const [sales, setSales] = useState<Sale[]>(() => (Array.isArray(initialCache.sales) ? initialCache.sales : []));
+  const [expenses, setExpenses] = useState<Expense[]>(() => (Array.isArray(initialCache.expenses) ? initialCache.expenses : []));
+  const [restocks, setRestocks] = useState<Restock[]>(() => (Array.isArray(initialCache.restocks) ? initialCache.restocks : []));
+  const [clients, setClients] = useState<Client[]>(() => (Array.isArray(initialCache.clients) ? initialCache.clients : []));
+  const [clientTransactions, setClientTransactions] = useState<ClientTransaction[]>(() => (Array.isArray(initialCache.clientTransactions) ? initialCache.clientTransactions : []));
+  const [quotations, setQuotations] = useState<Quotation[]>(() => (Array.isArray(initialCache.quotations) ? initialCache.quotations : []));
+  const [invoices, setInvoices] = useState<Invoice[]>(() => (Array.isArray(initialCache.invoices) ? initialCache.invoices : []));
+  const [alerts, setAlerts] = useState<AlertRule[]>(() => (Array.isArray(initialCache.alerts) ? initialCache.alerts : []));
+  const [triggeredAlerts, setTriggeredAlerts] = useState<TriggeredAlert[]>(() => (Array.isArray(initialCache.triggeredAlerts) ? initialCache.triggeredAlerts : []));
   const [confirmModal, setConfirmModal] = useState<{
     isOpen: boolean;
     title: string;
@@ -535,20 +720,22 @@ export default function App() {
     onConfirm: () => {}
   });
 
-  const [isProductModalOpen, setIsProductModalOpen] = useState(false);
+  const savedCreateModal = safeStorage.get('rowina_open_create_modal', '');
+  const [isProductModalOpen, setIsProductModalOpen] = useState(() => savedCreateModal === 'product');
   const [isCsvImportModalOpen, setIsCsvImportModalOpen] = useState(false);
   const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
+  const [isQrLabelSheetOpen, setIsQrLabelSheetOpen] = useState(false);
   const [qrScannerMode, setQrScannerMode] = useState<QrScanActionMode>('sale');
-  const [isSaleModalOpen, setIsSaleModalOpen] = useState(false);
-  const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
-  const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
-  const [isAlertModalOpen, setIsAlertModalOpen] = useState(false);
-  const [isClientModalOpen, setIsClientModalOpen] = useState(false);
-  const [isQuotationModalOpen, setIsQuotationModalOpen] = useState(false);
-  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(false);
+  const [isSaleModalOpen, setIsSaleModalOpen] = useState(() => savedCreateModal === 'sale');
+  const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(() => savedCreateModal === 'expense');
+  const [isRestockModalOpen, setIsRestockModalOpen] = useState(() => savedCreateModal === 'restock');
+  const [isAlertModalOpen, setIsAlertModalOpen] = useState(() => savedCreateModal === 'alert');
+  const [isClientModalOpen, setIsClientModalOpen] = useState(() => savedCreateModal === 'client');
+  const [isQuotationModalOpen, setIsQuotationModalOpen] = useState(() => savedCreateModal === 'quotation');
+  const [isInvoiceModalOpen, setIsInvoiceModalOpen] = useState(() => savedCreateModal === 'invoice');
   const [isClientTransactionModalOpen, setIsClientTransactionModalOpen] = useState(false);
-  const [isStaffModalOpen, setIsStaffModalOpen] = useState(false);
-  const [isStoreModalOpen, setIsStoreModalOpen] = useState(false);
+  const [isStaffModalOpen, setIsStaffModalOpen] = useState(() => savedCreateModal === 'staff');
+  const [isStoreModalOpen, setIsStoreModalOpen] = useState(() => savedCreateModal === 'store');
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
   
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
@@ -556,55 +743,44 @@ export default function App() {
   const [editingStaff, setEditingStaff] = useState<UserProfile | null>(null);
   const [editingStore, setEditingStore] = useState<Store | null>(null);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
-  const [selectedProductId, setSelectedProductId] = useState<string>('');
-  const [isPortfolioBreakdownOpen, setIsPortfolioBreakdownOpen] = useState(false);
+  const [selectedProductId, setSelectedProductId] = useState<string>(() => safeStorage.get('rowina_selected_product_id', ''));
+  const [isPortfolioBreakdownOpen, setIsPortfolioBreakdownOpen] = useState(() => safeStorage.get('rowina_portfolio_breakdown_open', 'false') === 'true');
   
-  const [productForm, setProductForm] = useState<Partial<Product>>({ 
-    name: '', 
-    category: 'General', 
-    unit: 'pcs', 
-    stockQuantity: undefined, 
-    buyingPrice: undefined, 
-    sellingPrice: undefined,
-    lowStockThreshold: 5
-  });
-  const [saleForm, setSaleForm] = useState<Partial<Sale>>({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, discount: undefined, paymentMethod: 'Cash' });
-  const [expenseForm, setExpenseForm] = useState<Partial<Expense>>({ date: format(new Date(), 'yyyy-MM-dd'), description: '', category: 'Other', amount: undefined });
-  const [restockForm, setRestockForm] = useState<Partial<Restock>>({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, unitCost: undefined });
-  const [clientForm, setClientForm] = useState<Partial<Client>>({ name: '', phone: '', totalDebt: undefined });
-  const [clientTransactionForm, setClientTransactionForm] = useState<Partial<ClientTransaction>>({ 
-    date: format(new Date(), 'yyyy-MM-dd'), 
-    type: 'CREDIT', 
-    amount: undefined, 
-    description: '', 
-    clientId: '',
-  });
-  const [quotationForm, setQuotationForm] = useState<Partial<Quotation>>({
-    clientName: '',
-    date: format(new Date(), 'yyyy-MM-dd'),
-    items: [],
-    status: 'Draft',
-    totalAmount: 0
-  });
-  const [invoiceForm, setInvoiceForm] = useState<Partial<Invoice>>({
-    clientName: '',
-    date: format(new Date(), 'yyyy-MM-dd'),
-    items: [],
-    status: 'Pending',
-    totalAmount: 0,
-    paidAmount: 0
-  });
-  const [alertForm, setAlertForm] = useState<Partial<AlertRule>>({ name: '', type: 'LOW_STOCK', threshold: undefined, isActive: true });
-  const [staffForm, setStaffForm] = useState<{ email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string }>({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
-  const [storeForm, setStoreForm] = useState<Partial<Store>>({ name: '', location: '' });
+  const [productForm, setProductForm] = useState<Partial<Product>>(() => safeStorage.getJSON('rowina_draft_product', getDefaultProductForm()));
+  const [saleForm, setSaleForm] = useState<Partial<Sale>>(() => safeStorage.getJSON('rowina_draft_sale', getDefaultSaleForm()));
+  const [expenseForm, setExpenseForm] = useState<Partial<Expense>>(() => safeStorage.getJSON('rowina_draft_expense', getDefaultExpenseForm()));
+  const [restockForm, setRestockForm] = useState<Partial<Restock>>(() => safeStorage.getJSON('rowina_draft_restock', getDefaultRestockForm()));
+  const [clientForm, setClientForm] = useState<Partial<Client>>(() => safeStorage.getJSON('rowina_draft_client', getDefaultClientForm()));
+  const [clientTransactionForm, setClientTransactionForm] = useState<Partial<ClientTransaction>>(() => safeStorage.getJSON('rowina_draft_client_tx', getDefaultClientTransactionForm()));
+  const [quotationForm, setQuotationForm] = useState<Partial<Quotation>>(() => safeStorage.getJSON('rowina_draft_quotation', getDefaultQuotationForm()));
+  const [invoiceForm, setInvoiceForm] = useState<Partial<Invoice>>(() => safeStorage.getJSON('rowina_draft_invoice', getDefaultInvoiceForm()));
+  const [alertForm, setAlertForm] = useState<Partial<AlertRule>>(() => safeStorage.getJSON('rowina_draft_alert', getDefaultAlertForm()));
+  const [staffForm, setStaffForm] = useState<{ email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string }>(() =>
+    safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm())
+  );
+  const [storeForm, setStoreForm] = useState<Partial<Store>>(() => safeStorage.getJSON('rowina_draft_store', getDefaultStoreForm()));
   
-  const [reportDate, setReportDate] = useState(format(new Date(), 'yyyy-MM-dd'));
-  const [selectedDate, setSelectedDate] = useState(new Date());
-  const [currentMonth, setCurrentMonth] = useState(new Date());
+  const [reportDate, setReportDate] = useState(() => safeStorage.get('rowina_report_date', format(new Date(), 'yyyy-MM-dd')));
+  const [selectedDate, setSelectedDate] = useState(() => {
+    const saved = safeStorage.get('rowina_calendar_selected_date', '');
+    if (saved) {
+      const parsed = parseISO(saved);
+      if (isValid(parsed)) return parsed;
+    }
+    return new Date();
+  });
+  const [currentMonth, setCurrentMonth] = useState(() => {
+    const saved = safeStorage.get('rowina_calendar_selected_date', '');
+    if (saved) {
+      const parsed = parseISO(saved);
+      if (isValid(parsed)) return parsed;
+    }
+    return new Date();
+  });
   const [modalSearch, setModalSearch] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
-  const [productsSearch, setProductsSearch] = useState('');
-  const [receiptsSearch, setReceiptsSearch] = useState('');
+  const [productsSearch, setProductsSearch] = useState(() => safeStorage.get('rowina_search_products', ''));
+  const [receiptsSearch, setReceiptsSearch] = useState(() => safeStorage.get('rowina_search_receipts', ''));
 
   useEffect(() => {
     if (globalError) {
@@ -619,11 +795,119 @@ export default function App() {
       return () => clearTimeout(timer);
     }
   }, [globalSuccess]);
-  const [clientsSearch, setClientsSearch] = useState('');
+  const [clientsSearch, setClientsSearch] = useState(() => safeStorage.get('rowina_search_clients', ''));
   const [staffSearch, setStaffSearch] = useState('');
   const [alertsSearch, setAlertsSearch] = useState('');
 
-  const [staff, setStaff] = useState<UserProfile[]>([]);
+  const [staff, setStaff] = useState<UserProfile[]>(() => (Array.isArray(initialCache.staff) ? initialCache.staff : []));
+
+  useEffect(() => {
+    safeStorage.set('rowina_selected_store_id', selectedStoreId);
+  }, [selectedStoreId]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_selected_product_id', selectedProductId || '');
+  }, [selectedProductId]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_portfolio_breakdown_open', isPortfolioBreakdownOpen ? 'true' : 'false');
+  }, [isPortfolioBreakdownOpen]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_report_date', reportDate);
+  }, [reportDate]);
+
+  useEffect(() => {
+    if (isValid(selectedDate)) {
+      safeStorage.set('rowina_calendar_selected_date', format(selectedDate, 'yyyy-MM-dd'));
+    }
+  }, [selectedDate]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_search_products', productsSearch);
+  }, [productsSearch]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_search_receipts', receiptsSearch);
+  }, [receiptsSearch]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_search_clients', clientsSearch);
+  }, [clientsSearch]);
+
+  useEffect(() => {
+    if (!editingProduct) safeStorage.setJSON('rowina_draft_product', productForm);
+  }, [productForm, editingProduct]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_sale', saleForm);
+  }, [saleForm]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_expense', expenseForm);
+  }, [expenseForm]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_restock', restockForm);
+  }, [restockForm]);
+
+  useEffect(() => {
+    if (!editingClient) safeStorage.setJSON('rowina_draft_client', clientForm);
+  }, [clientForm, editingClient]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_client_tx', clientTransactionForm);
+  }, [clientTransactionForm]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_quotation', quotationForm);
+  }, [quotationForm]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_invoice', invoiceForm);
+  }, [invoiceForm]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_draft_alert', alertForm);
+  }, [alertForm]);
+
+  useEffect(() => {
+    if (!editingStaff) safeStorage.setJSON('rowina_draft_staff', staffForm);
+  }, [staffForm, editingStaff]);
+
+  useEffect(() => {
+    if (!editingStore) safeStorage.setJSON('rowina_draft_store', storeForm);
+  }, [storeForm, editingStore]);
+
+  useEffect(() => {
+    const activeCreate =
+      isProductModalOpen && !editingProduct ? 'product' :
+      isSaleModalOpen ? 'sale' :
+      isExpenseModalOpen ? 'expense' :
+      isRestockModalOpen ? 'restock' :
+      isAlertModalOpen ? 'alert' :
+      isClientModalOpen && !editingClient ? 'client' :
+      isQuotationModalOpen ? 'quotation' :
+      isInvoiceModalOpen ? 'invoice' :
+      isStaffModalOpen && !editingStaff ? 'staff' :
+      isStoreModalOpen && !editingStore ? 'store' : '';
+    safeStorage.set('rowina_open_create_modal', activeCreate);
+  }, [
+    isProductModalOpen,
+    editingProduct,
+    isSaleModalOpen,
+    isExpenseModalOpen,
+    isRestockModalOpen,
+    isAlertModalOpen,
+    isClientModalOpen,
+    editingClient,
+    isQuotationModalOpen,
+    isInvoiceModalOpen,
+    isStaffModalOpen,
+    editingStaff,
+    isStoreModalOpen,
+    editingStore
+  ]);
 
   // PWA Install Logic
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
@@ -674,6 +958,7 @@ export default function App() {
     setIsProductModalOpen(false);
     setIsCsvImportModalOpen(false);
     setIsQrScannerOpen(false);
+    setIsQrLabelSheetOpen(false);
     setIsSaleModalOpen(false);
     setIsExpenseModalOpen(false);
     setIsRestockModalOpen(false);
@@ -690,6 +975,7 @@ export default function App() {
     setEditingStaff(null);
     setEditingStore(null);
     setModalSearch('');
+    safeStorage.set('rowina_open_create_modal', '');
   };
 
   const handleQrProductMatched = (product: Product, mode: QrScanActionMode) => {
@@ -762,12 +1048,33 @@ export default function App() {
         }
 
         if (currentUser) {
+          const prevUid = safeStorage.get('rowina_last_uid', '');
+          if (prevUid && prevUid !== currentUser.uid) {
+            safeStorage.remove(`rowina_backup_cache_${prevUid}`);
+            setStores([]);
+            setProducts([]);
+            setSales([]);
+            setExpenses([]);
+            setRestocks([]);
+            setClients([]);
+            setClientTransactions([]);
+            setQuotations([]);
+            setInvoices([]);
+            setAlerts([]);
+            setTriggeredAlerts([]);
+            setStaff([]);
+            setUserProfile(null);
+          }
+          safeStorage.set('rowina_last_uid', currentUser.uid);
+          wasAuthenticatedRef.current = true;
+
           const isOwnerAdmin = currentUser.email?.toLowerCase() === 'richielwondo434@gmail.com';
           const userDocRef = doc(db, 'users', currentUser.uid);
           const emailDocRef = doc(db, 'users', currentUser.email?.toLowerCase() || 'unknown');
 
-          // Set default baseline role immediately so UI is responsive
-          const initialRole: UserRole = isOwnerAdmin ? 'executive' : 'executive';
+          // Preserve cached role when already loaded so UI does not flicker or reset tab on refresh
+          const cachedSnapshot = safeStorage.getJSON<CachedAccountSnapshot>(`rowina_backup_cache_${currentUser.uid}`, {});
+          const initialRole: UserRole = isOwnerAdmin ? 'executive' : (cachedSnapshot.userProfile?.role || 'executive');
           setUserRole(initialRole);
 
           // Real-time synchronization of user profile without blocking timeouts
@@ -872,9 +1179,16 @@ export default function App() {
     };
   }, []);
 
-  // Clear data on logout
+  // Only clear cached user records on explicit sign-out after auth has settled
   useEffect(() => {
-    if (!user) {
+    if (!isAuthReady) return;
+    if (!user && wasAuthenticatedRef.current) {
+      const lastUid = safeStorage.get('rowina_last_uid', '');
+      if (lastUid) {
+        safeStorage.remove(`rowina_backup_cache_${lastUid}`);
+        safeStorage.remove('rowina_last_uid');
+      }
+      wasAuthenticatedRef.current = false;
       setStores([]);
       setProducts([]);
       setSales([]);
@@ -889,7 +1203,49 @@ export default function App() {
       setStaff([]);
       setUserProfile(null);
     }
-  }, [user]);
+  }, [isAuthReady, user]);
+
+  // Mirror synced account collections to localStorage continuously so refresh/restart never blanks or loses data
+  useEffect(() => {
+    if (!user?.uid) return;
+    const nowIso = new Date().toISOString();
+    const snapshot: CachedAccountSnapshot = {
+      stores,
+      products,
+      sales,
+      expenses,
+      restocks,
+      clients,
+      clientTransactions,
+      quotations,
+      invoices,
+      alerts,
+      triggeredAlerts,
+      dailyGoals,
+      staff,
+      userProfile,
+      updatedAt: nowIso
+    };
+    safeStorage.setJSON(`rowina_backup_cache_${user.uid}`, snapshot);
+    safeStorage.set('rowina_last_autosave_at', nowIso);
+    setLastAutoSaveAt(nowIso);
+  }, [
+    user?.uid,
+    stores,
+    products,
+    sales,
+    expenses,
+    restocks,
+    clients,
+    clientTransactions,
+    quotations,
+    invoices,
+    alerts,
+    triggeredAlerts,
+    dailyGoals,
+    staff,
+    userProfile
+  ]);
 
   const accountOwnerId = userProfile?.ownerId || user?.uid || '';
   const assignedStoreIdsKey = (userProfile?.assignedStoreIds || []).join(',');
@@ -904,11 +1260,12 @@ export default function App() {
     const assignedStoreIds = assignedStoreIdsKey ? assignedStoreIdsKey.split(',').filter(Boolean) : [];
 
     const syncSelectedStore = (storesData: Store[]) => {
+      if (storesData.length === 0) return;
       if (selectedStoreId !== 'ALL') {
         if (!storesData.find(s => s.id === selectedStoreId)) {
-          setSelectedStoreId(storesData.length > 0 ? storesData[0].id : 'ALL');
+          setSelectedStoreId(storesData[0].id);
         }
-      } else if (userRole !== 'executive' && storesData.length > 0) {
+      } else if (userRole !== 'executive') {
         setSelectedStoreId(storesData[0].id);
       }
     };
@@ -1163,6 +1520,348 @@ export default function App() {
       handleFirestoreError(err, OperationType.WRITE, 'dailySalesGoals');
     } finally {
       setIsSavingGoal(false);
+    }
+  };
+
+  const handleExportFullBackup = () => {
+    const exportedAt = new Date().toISOString();
+    const backupPayload = {
+      app: 'Rowina Sales Tracker',
+      version: 1,
+      exportedAt,
+      account: {
+        email: user?.email || '',
+        uid: user?.uid || '',
+        ownerId: accountOwnerId || ''
+      },
+      preferences: {
+        currencyCode,
+        theme,
+        dailySalesGoal,
+        selectedStoreId,
+        timePeriod,
+        paymentMethodFilter,
+        activeTab,
+        documentSubTab
+      },
+      data: {
+        stores,
+        products,
+        sales,
+        expenses,
+        restocks,
+        clients,
+        clientTransactions,
+        quotations,
+        invoices,
+        alerts,
+        triggeredAlerts,
+        dailyGoals
+      }
+    };
+
+    const jsonString = JSON.stringify(backupPayload, null, 2);
+    const blob = new Blob([jsonString], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `rowina-full-backup-${format(new Date(), 'yyyy-MM-dd-HHmm')}.json`;
+    link.click();
+    URL.revokeObjectURL(url);
+
+    safeStorage.set('rowina_last_backup_at', exportedAt);
+    setLastBackupAt(exportedAt);
+    setGlobalSuccess('Full backup saved to your device.');
+  };
+
+  const handleRestoreBackupFile = async (file: File) => {
+    if (!file || isRestoringBackup) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text);
+      const data = parsed?.data || parsed;
+      if (!data || typeof data !== 'object') {
+        throw new Error('Invalid backup file structure.');
+      }
+
+      const bStores: Store[] = Array.isArray(data.stores) ? data.stores : [];
+      const bProducts: Product[] = Array.isArray(data.products) ? data.products : [];
+      const bSales: Sale[] = Array.isArray(data.sales) ? data.sales : [];
+      const bExpenses: Expense[] = Array.isArray(data.expenses) ? data.expenses : [];
+      const bRestocks: Restock[] = Array.isArray(data.restocks) ? data.restocks : [];
+      const bClients: Client[] = Array.isArray(data.clients) ? data.clients : [];
+      const bClientTx: ClientTransaction[] = Array.isArray(data.clientTransactions) ? data.clientTransactions : [];
+      const bQuotations: Quotation[] = Array.isArray(data.quotations) ? data.quotations : [];
+      const bInvoices: Invoice[] = Array.isArray(data.invoices) ? data.invoices : [];
+      const bAlerts: AlertRule[] = Array.isArray(data.alerts) ? data.alerts : [];
+      const bTriggered: TriggeredAlert[] = Array.isArray(data.triggeredAlerts) ? data.triggeredAlerts : [];
+      const bGoals: DailySalesGoal[] = Array.isArray(data.dailyGoals) ? data.dailyGoals : [];
+
+      const totalCount =
+        bStores.length + bProducts.length + bSales.length + bExpenses.length +
+        bRestocks.length + bClients.length + bClientTx.length + bQuotations.length +
+        bInvoices.length + bAlerts.length + bTriggered.length + bGoals.length;
+
+      if (totalCount === 0 && !parsed?.preferences) {
+        throw new Error('This backup file does not contain any Rowina records.');
+      }
+
+      setConfirmModal({
+        isOpen: true,
+        title: 'RESTORE FULL BACKUP',
+        message: `Restore ${totalCount} records from ${file.name}? Existing records with matching IDs will be updated and missing records will be restored.`,
+        onConfirm: async () => {
+          setConfirmModal(prev => ({ ...prev, isOpen: false }));
+          setIsRestoringBackup(true);
+          setGlobalError(null);
+          try {
+            const prefs = parsed?.preferences;
+            if (prefs) {
+              if (typeof prefs.currencyCode === 'string') setCurrencyCode(prefs.currencyCode);
+              if (prefs.theme === 'light' || prefs.theme === 'dark') setTheme(prefs.theme);
+              if (typeof prefs.dailySalesGoal === 'string') setDailySalesGoal(prefs.dailySalesGoal);
+              if (typeof prefs.selectedStoreId === 'string') setSelectedStoreId(prefs.selectedStoreId);
+              if (prefs.timePeriod) setTimePeriod(prefs.timePeriod);
+              if (prefs.paymentMethodFilter) setPaymentMethodFilter(prefs.paymentMethodFilter);
+            }
+
+            const mergeById = <T extends { id: string }>(current: T[], incoming: T[]): T[] => {
+              const map = new Map<string, T>();
+              current.forEach(item => map.set(item.id, item));
+              incoming.forEach(item => {
+                if (item && item.id) map.set(item.id, item);
+              });
+              return Array.from(map.values());
+            };
+
+            if (bStores.length) setStores(prev => mergeById(prev, bStores));
+            if (bProducts.length) setProducts(prev => mergeById(prev, bProducts));
+            if (bSales.length) setSales(prev => mergeById(prev, bSales));
+            if (bExpenses.length) setExpenses(prev => mergeById(prev, bExpenses));
+            if (bRestocks.length) setRestocks(prev => mergeById(prev, bRestocks));
+            if (bClients.length) setClients(prev => mergeById(prev, bClients));
+            if (bClientTx.length) setClientTransactions(prev => mergeById(prev, bClientTx));
+            if (bQuotations.length) setQuotations(prev => mergeById(prev, bQuotations));
+            if (bInvoices.length) setInvoices(prev => mergeById(prev, bInvoices));
+            if (bAlerts.length) setAlerts(prev => mergeById(prev, bAlerts));
+            if (bTriggered.length) setTriggeredAlerts(prev => mergeById(prev, bTriggered));
+            if (bGoals.length) setDailyGoals(prev => mergeById(prev, bGoals));
+
+            if (user?.uid) {
+              const ownerId = accountOwnerId || user.uid;
+              const fallbackStoreId = bStores[0]?.id || stores[0]?.id || '';
+              const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+
+              const sanitizeId = (rawId: string | undefined, prefix: string, idx: number) => {
+                const cleaned = (rawId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+                return cleaned || `${prefix}_${Date.now()}_${idx}`;
+              };
+
+              bStores.forEach((s, idx) => {
+                if (!s.name) return;
+                const docId = sanitizeId(s.id, 'store', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'stores', docId), {
+                    userId: ownerId,
+                    name: String(s.name).slice(0, 100),
+                    location: String(s.location || '').slice(0, 200),
+                    createdAt: s.createdAt || new Date().toISOString()
+                  })
+                );
+              });
+
+              bProducts.forEach((p, idx) => {
+                const storeId = p.storeId || fallbackStoreId;
+                if (!p.name || !storeId) return;
+                const docId = sanitizeId(p.id, 'prod', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'products', docId), {
+                    userId: ownerId,
+                    storeId,
+                    name: String(p.name).slice(0, 100),
+                    category: String(p.category || 'General').slice(0, 50),
+                    unit: String(p.unit || 'pcs').slice(0, 20),
+                    stockQuantity: Number(p.stockQuantity) || 0,
+                    buyingPrice: Number(p.buyingPrice) || 0,
+                    sellingPrice: Number(p.sellingPrice) || 0,
+                    lowStockThreshold: Number(p.lowStockThreshold ?? 5)
+                  })
+                );
+              });
+
+              bSales.forEach((s, idx) => {
+                const storeId = s.storeId || fallbackStoreId;
+                if (!s.productId || !storeId || !(Number(s.quantity) > 0)) return;
+                const docId = sanitizeId(s.id, 'sale', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'sales', docId), {
+                    userId: ownerId,
+                    storeId,
+                    date: s.date || format(new Date(), 'yyyy-MM-dd'),
+                    productId: s.productId,
+                    quantity: Number(s.quantity),
+                    sellingPrice: Number(s.sellingPrice) || 0,
+                    buyingPrice: Number(s.buyingPrice) || 0,
+                    discount: Number(s.discount) || 0,
+                    paymentMethod: String(s.paymentMethod || 'Cash').slice(0, 50)
+                  })
+                );
+              });
+
+              bExpenses.forEach((e, idx) => {
+                const storeId = e.storeId || fallbackStoreId;
+                if (!e.description || !storeId) return;
+                const docId = sanitizeId(e.id, 'exp', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'expenses', docId), {
+                    userId: ownerId,
+                    storeId,
+                    date: e.date || format(new Date(), 'yyyy-MM-dd'),
+                    description: String(e.description).slice(0, 200),
+                    category: String(e.category || 'Other').slice(0, 50),
+                    amount: Number(e.amount) || 0
+                  })
+                );
+              });
+
+              bRestocks.forEach((r, idx) => {
+                const storeId = r.storeId || fallbackStoreId;
+                if (!r.productId || !storeId || !(Number(r.quantity) > 0)) return;
+                const docId = sanitizeId(r.id, 'rst', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'restocks', docId), {
+                    userId: ownerId,
+                    storeId,
+                    date: r.date || format(new Date(), 'yyyy-MM-dd'),
+                    productId: r.productId,
+                    quantity: Number(r.quantity),
+                    unitCost: Number(r.unitCost) || 0
+                  })
+                );
+              });
+
+              bClients.forEach((c, idx) => {
+                const storeId = c.storeId || fallbackStoreId;
+                if (!c.name || !storeId) return;
+                const docId = sanitizeId(c.id, 'cli', idx);
+                const existingClient = clients.find(cur => cur.id === docId);
+                ops.push(batch =>
+                  batch.set(doc(db, 'clients', docId), {
+                    userId: ownerId,
+                    storeId,
+                    name: String(c.name).slice(0, 100),
+                    phone: String(c.phone || 'N/A').slice(0, 20),
+                    totalDebt: Number(c.totalDebt) || 0,
+                    createdAt: existingClient?.createdAt || c.createdAt || format(new Date(), 'yyyy-MM-dd')
+                  })
+                );
+              });
+
+              bClientTx.forEach((t, idx) => {
+                const storeId = t.storeId || fallbackStoreId;
+                if (!t.clientId || !storeId) return;
+                const docId = sanitizeId(t.id, 'ctx', idx);
+                const txPayload: Record<string, any> = {
+                  userId: ownerId,
+                  storeId,
+                  clientId: t.clientId,
+                  date: t.date || format(new Date(), 'yyyy-MM-dd'),
+                  type: t.type === 'PAYMENT' ? 'PAYMENT' : 'CREDIT',
+                  amount: Number(t.amount) || 0,
+                  description: String(t.description || '').slice(0, 500)
+                };
+                if (t.productId) txPayload.productId = t.productId;
+                if (t.quantity !== undefined) txPayload.quantity = Number(t.quantity);
+                ops.push(batch => batch.set(doc(db, 'clientTransactions', docId), txPayload));
+              });
+
+              bQuotations.forEach((q, idx) => {
+                const storeId = q.storeId || fallbackStoreId;
+                if (!q.clientName || !storeId) return;
+                const docId = sanitizeId(q.id, 'quo', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'quotations', docId), {
+                    userId: ownerId,
+                    storeId,
+                    clientId: q.clientId || '',
+                    clientName: String(q.clientName).slice(0, 100),
+                    date: q.date || format(new Date(), 'yyyy-MM-dd'),
+                    items: Array.isArray(q.items) ? q.items : [],
+                    totalAmount: Number(q.totalAmount) || 0,
+                    status: q.status || 'Draft'
+                  })
+                );
+              });
+
+              bInvoices.forEach((inv, idx) => {
+                const storeId = inv.storeId || fallbackStoreId;
+                if (!inv.clientName || !storeId) return;
+                const docId = sanitizeId(inv.id, 'inv', idx);
+                ops.push(batch =>
+                  batch.set(doc(db, 'invoices', docId), {
+                    userId: ownerId,
+                    storeId,
+                    clientId: inv.clientId || '',
+                    clientName: String(inv.clientName).slice(0, 100),
+                    date: inv.date || format(new Date(), 'yyyy-MM-dd'),
+                    items: Array.isArray(inv.items) ? inv.items : [],
+                    totalAmount: Number(inv.totalAmount) || 0,
+                    paidAmount: Number(inv.paidAmount) || 0,
+                    status: inv.status || 'Pending'
+                  })
+                );
+              });
+
+              bAlerts.forEach((a, idx) => {
+                const storeId = a.storeId || fallbackStoreId;
+                if (!a.name || !storeId) return;
+                const docId = sanitizeId(a.id, 'alr', idx);
+                const payload: Record<string, any> = {
+                  userId: ownerId,
+                  storeId,
+                  name: String(a.name).slice(0, 100),
+                  type: String(a.type || 'LOW_STOCK').slice(0, 50),
+                  threshold: Number(a.threshold) || 0,
+                  isActive: Boolean(a.isActive),
+                  createdAt: a.createdAt || new Date().toISOString()
+                };
+                if (a.targetId) payload.targetId = a.targetId;
+                ops.push(batch => batch.set(doc(db, 'alertRules', docId), payload));
+              });
+
+              bGoals.forEach((g, idx) => {
+                if (!g.date) return;
+                const storeKey = g.storeId || 'ALL';
+                const goalId = `${ownerId}_${storeKey}_${g.date}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128) || `goal_${idx}`;
+                ops.push(batch =>
+                  batch.set(doc(db, 'dailySalesGoals', goalId), {
+                    userId: ownerId,
+                    storeId: storeKey,
+                    date: g.date,
+                    targetAmount: Math.max(0, Number(g.targetAmount) || 0),
+                    updatedAt: g.updatedAt || new Date().toISOString()
+                  })
+                );
+              });
+
+              for (let i = 0; i < ops.length; i += 400) {
+                const batch = writeBatch(db);
+                ops.slice(i, i + 400).forEach(op => op(batch));
+                await withTimeout(batch.commit(), 15000, 'Restoring backup to cloud timed out.');
+              }
+            }
+
+            setGlobalSuccess(`Restored ${totalCount} records from backup.`);
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : 'Failed to restore backup.';
+            setGlobalError(msg);
+          } finally {
+            setIsRestoringBackup(false);
+          }
+        }
+      });
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Could not read backup file.');
     }
   };
 
@@ -1583,7 +2282,12 @@ export default function App() {
         setProducts(prev => [...prev.filter(p => p.id !== newDocRef.id), { ...payload, id: newDocRef.id } as Product]);
         setGlobalSuccess(`Product "${trimmedName}" added.`);
       }
-      setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
+      if (!editingProduct) {
+        const fresh = getDefaultProductForm();
+        setProductForm(fresh);
+        safeStorage.remove('rowina_draft_product');
+      }
+      safeStorage.set('rowina_open_create_modal', '');
       setIsProductModalOpen(false);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to save product";
@@ -1799,7 +2503,9 @@ export default function App() {
 
       setSales(prev => [...prev.filter(s => s.id !== newSaleDocRef.id), { ...saleData, id: newSaleDocRef.id } as Sale]);
       setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
-      setSaleForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, discount: undefined, paymentMethod: 'Cash' });
+      setSaleForm(getDefaultSaleForm());
+      safeStorage.remove('rowina_draft_sale');
+      safeStorage.set('rowina_open_create_modal', '');
       setModalSearch('');
       setIsSaleModalOpen(false);
       setGlobalSuccess(`Sale recorded: ${qtyVal} × ${product.name}.`);
@@ -1852,7 +2558,9 @@ export default function App() {
       await withTimeout(setDoc(newDocRef, expenseData), 8000, "Recording expense timed out. Please try again.");
       
       setExpenses(prev => [...prev.filter(e => e.id !== newDocRef.id), { ...expenseData, id: newDocRef.id } as Expense]);
-      setExpenseForm({ date: format(new Date(), 'yyyy-MM-dd'), description: '', category: 'Other', amount: undefined });
+      setExpenseForm(getDefaultExpenseForm());
+      safeStorage.remove('rowina_draft_expense');
+      safeStorage.set('rowina_open_create_modal', '');
       setIsExpenseModalOpen(false);
       setGlobalSuccess(`Expense "${trimmedDesc}" recorded.`);
     } catch (err) {
@@ -1918,7 +2626,9 @@ export default function App() {
 
       setRestocks(prev => [...prev.filter(r => r.id !== newDocRef.id), { ...restockData, id: newDocRef.id } as Restock]);
       setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
-      setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, unitCost: undefined });
+      setRestockForm(getDefaultRestockForm());
+      safeStorage.remove('rowina_draft_restock');
+      safeStorage.set('rowina_open_create_modal', '');
       setModalSearch('');
       setIsRestockModalOpen(false);
       setGlobalSuccess(`Restocked ${qtyVal} × ${product.name}.`);
@@ -1962,7 +2672,9 @@ export default function App() {
         createdAt: new Date().toISOString()
       }), 8000, "Recording alert rule timed out. Please try again.");
 
-      setAlertForm({ name: '', type: 'LOW_STOCK', threshold: undefined, isActive: true });
+      setAlertForm(getDefaultAlertForm());
+      safeStorage.remove('rowina_draft_alert');
+      safeStorage.set('rowina_open_create_modal', '');
       setIsAlertModalOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to add alert";
@@ -2011,7 +2723,11 @@ export default function App() {
           createdAt: format(new Date(), 'yyyy-MM-dd')
         }), 8000, "Creating client timed out. Please try again.");
       }
-      setClientForm({ name: '', phone: '', totalDebt: undefined });
+      if (!editingClient) {
+        setClientForm(getDefaultClientForm());
+        safeStorage.remove('rowina_draft_client');
+      }
+      safeStorage.set('rowina_open_create_modal', '');
       setIsClientModalOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to save client";
@@ -2132,13 +2848,8 @@ export default function App() {
       
       await withTimeout(batch.commit(), 8000, "Recording transaction timed out. Please try again.");
       
-      setClientTransactionForm({
-        date: format(new Date(), 'yyyy-MM-dd'), 
-        type: 'CREDIT', 
-        amount: undefined, 
-        description: '', 
-        clientId: '', 
-      });
+      setClientTransactionForm(getDefaultClientTransactionForm());
+      safeStorage.remove('rowina_draft_client_tx');
       setIsClientTransactionModalOpen(false);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to record transaction";
@@ -2182,14 +2893,9 @@ export default function App() {
         storeId,
       }), 8000, "Saving quotation timed out. Please try again.");
 
-      setQuotationForm({
-        clientName: '',
-        clientId: '',
-        date: format(new Date(), 'yyyy-MM-dd'),
-        items: [],
-        status: 'Draft',
-        totalAmount: 0
-      });
+      setQuotationForm({ ...getDefaultQuotationForm(), clientId: '' });
+      safeStorage.remove('rowina_draft_quotation');
+      safeStorage.set('rowina_open_create_modal', '');
       setIsQuotationModalOpen(false);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : "Failed to save quotation");
@@ -2287,15 +2993,9 @@ export default function App() {
 
       await withTimeout(batch.commit(), 8000, "Saving invoice timed out. Please try again.");
 
-      setInvoiceForm({
-        clientName: '',
-        clientId: '',
-        date: format(new Date(), 'yyyy-MM-dd'),
-        items: [],
-        status: 'Pending',
-        totalAmount: 0,
-        paidAmount: 0
-      });
+      setInvoiceForm({ ...getDefaultInvoiceForm(), clientId: '' });
+      safeStorage.remove('rowina_draft_invoice');
+      safeStorage.set('rowina_open_create_modal', '');
       setIsInvoiceModalOpen(false);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : "Failed to save invoice");
@@ -2533,7 +3233,11 @@ export default function App() {
         ]);
         setGlobalSuccess(`${trimmedDisplayName} authorized as ${staffForm.role === 'executive' ? 'Executive' : 'Staff'}.`);
       }
-      setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
+      if (!editingStaff) {
+        setStaffForm(getDefaultStaffForm());
+        safeStorage.remove('rowina_draft_staff');
+      }
+      safeStorage.set('rowina_open_create_modal', '');
       setIsStaffModalOpen(false);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to save staff";
@@ -2610,7 +3314,11 @@ export default function App() {
         ]);
         setGlobalSuccess(`Store "${trimmedName}" created.`);
       }
-      setStoreForm({ name: '', location: '' });
+      if (!editingStore) {
+        setStoreForm(getDefaultStoreForm());
+        safeStorage.remove('rowina_draft_store');
+      }
+      safeStorage.set('rowina_open_create_modal', '');
       setIsStoreModalOpen(false);
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to save store";
@@ -3374,6 +4082,12 @@ export default function App() {
 
   const handleLogout = async () => {
     try {
+      const uid = user?.uid || safeStorage.get('rowina_last_uid', '');
+      if (uid) {
+        safeStorage.remove(`rowina_backup_cache_${uid}`);
+      }
+      safeStorage.remove('rowina_last_uid');
+      wasAuthenticatedRef.current = false;
       await signOut(auth);
       setActiveTab('portfolio');
       setShowAuthScreen(true);
@@ -4364,7 +5078,7 @@ export default function App() {
                     type="button"
                     onClick={() => requireAuth(() => {
                       closeAllModals();
-                      setSaleForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, discount: undefined, paymentMethod: 'Cash' });
+                      setSaleForm(prev => ({ ...getDefaultSaleForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                       setIsSaleModalOpen(true);
                     })}
                     className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 py-1 rounded-full hover:bg-rowina-blue/10 transition-all cursor-pointer active:scale-95"
@@ -4375,7 +5089,7 @@ export default function App() {
                     type="button"
                     onClick={() => requireAuth(() => {
                       closeAllModals();
-                      setExpenseForm({ date: format(new Date(), 'yyyy-MM-dd'), description: '', category: 'Other', amount: undefined });
+                      setExpenseForm(prev => ({ ...getDefaultExpenseForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                       setIsExpenseModalOpen(true);
                     })}
                     className="text-[10px] rowina-mono text-zinc-500 border border-zinc-800 px-3 py-1 rounded-full hover:bg-white/5 transition-all cursor-pointer active:scale-95"
@@ -4772,6 +5486,16 @@ export default function App() {
                     >
                       <QrCode size={14} /> SCAN QR
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => requireAuth(() => {
+                        closeAllModals();
+                        setIsQrLabelSheetOpen(true);
+                      })}
+                      className="text-[10px] rowina-mono text-white border border-zinc-700 bg-zinc-900/70 px-3 sm:px-4 py-2 rounded-full hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center gap-2 cursor-pointer font-bold"
+                    >
+                      <Printer size={14} /> QR LABELS
+                    </button>
                     <button 
                       type="button"
                       onClick={() => requireAuth(() => { closeAllModals(); setIsCsvImportModalOpen(true); })}
@@ -4783,7 +5507,7 @@ export default function App() {
                       type="button"
                       onClick={() => requireAuth(() => {
                         closeAllModals();
-                        setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, unitCost: undefined });
+                        setRestockForm(prev => ({ ...getDefaultRestockForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                         setIsRestockModalOpen(true);
                       })}
                       className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-3 sm:px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2 cursor-pointer"
@@ -4794,7 +5518,8 @@ export default function App() {
                       type="button"
                       onClick={() => requireAuth(() => {
                         closeAllModals();
-                        setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
+                        setEditingProduct(null);
+                        setProductForm(safeStorage.getJSON('rowina_draft_product', getDefaultProductForm()));
                         setIsProductModalOpen(true);
                       })}
                       className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
@@ -4825,7 +5550,8 @@ export default function App() {
                         actionLabel="ADD PRODUCT"
                         onAction={() => requireAuth(() => {
                           closeAllModals();
-                          setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
+                          setEditingProduct(null);
+                          setProductForm(safeStorage.getJSON('rowina_draft_product', getDefaultProductForm()));
                           setIsProductModalOpen(true);
                         })}
                       />
@@ -5864,13 +6590,7 @@ export default function App() {
               <div className="flex gap-2">
                 <button 
                   onClick={() => requireAuth(() => {
-                    setQuotationForm({
-                      clientName: '',
-                      date: format(new Date(), 'yyyy-MM-dd'),
-                      items: [],
-                      status: 'Draft',
-                      totalAmount: 0
-                    });
+                    setQuotationForm(prev => ({ ...getDefaultQuotationForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                     setIsQuotationModalOpen(true);
                   })}
                   className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-rowina-blue hover:text-black transition-all"
@@ -5879,14 +6599,7 @@ export default function App() {
                 </button>
                 <button 
                   onClick={() => requireAuth(() => {
-                    setInvoiceForm({
-                      clientName: '',
-                      date: format(new Date(), 'yyyy-MM-dd'),
-                      items: [],
-                      status: 'Pending',
-                      totalAmount: 0,
-                      paidAmount: 0
-                    });
+                    setInvoiceForm(prev => ({ ...getDefaultInvoiceForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                     setIsInvoiceModalOpen(true);
                   })}
                   className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-emerald-500 hover:text-black transition-all"
@@ -6007,14 +6720,7 @@ export default function App() {
                       description="Generate client invoices to demand pending payments."
                       actionLabel="NEW INVOICE"
                       onAction={() => requireAuth(() => {
-                        setInvoiceForm({
-                          clientName: '',
-                          date: format(new Date(), 'yyyy-MM-dd'),
-                          items: [],
-                          status: 'Pending',
-                          totalAmount: 0,
-                          paidAmount: 0
-                        });
+                        setInvoiceForm(prev => ({ ...getDefaultInvoiceForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                         setIsInvoiceModalOpen(true);
                       })}
                     />
@@ -6063,13 +6769,7 @@ export default function App() {
                       description="Create quotations or price estimates to pitch to prospective clients."
                       actionLabel="NEW QUOTE"
                       onAction={() => requireAuth(() => {
-                        setQuotationForm({
-                          clientName: '',
-                          date: format(new Date(), 'yyyy-MM-dd'),
-                          items: [],
-                          status: 'Draft',
-                          totalAmount: 0
-                        });
+                        setQuotationForm(prev => ({ ...getDefaultQuotationForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
                         setIsQuotationModalOpen(true);
                       })}
                     />
@@ -6093,7 +6793,7 @@ export default function App() {
               <button 
                 onClick={() => requireAuth(() => {
                   setEditingClient(null);
-                  setClientForm({ name: '', phone: '', totalDebt: undefined });
+                  setClientForm(safeStorage.getJSON('rowina_draft_client', getDefaultClientForm()));
                   setIsClientModalOpen(true);
                 })}
                 className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center"
@@ -6602,8 +7302,85 @@ export default function App() {
             className="space-y-8"
           >
             <div className="space-y-2">
-              <h2 className="text-2xl font-bold rowina-title">Security Settings</h2>
-              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Configure App Lock & Access</p>
+              <h2 className="text-2xl font-bold rowina-title">Security &amp; Backup</h2>
+              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Configure App Lock, Access &amp; Full Data Backup</p>
+            </div>
+
+            <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-4 text-rowina-blue">
+                  <Save size={30} />
+                  <div>
+                    <h3 className="text-white font-bold">Auto-Save &amp; Full Backup</h3>
+                    <p className="text-zinc-500 text-xs">
+                      Every item, sale, expense, goal, draft, and preference is automatically saved locally and synced to your account across refreshes.
+                    </p>
+                  </div>
+                </div>
+                <span className="rowina-mono text-[9px] text-emerald-400 uppercase font-bold tracking-widest whitespace-nowrap">
+                  AUTO-SAVE ACTIVE
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
+                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Products</p>
+                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{products.length}</p>
+                </div>
+                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
+                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Sales &amp; Expenses</p>
+                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{sales.length + expenses.length}</p>
+                </div>
+                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
+                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Clients &amp; Docs</p>
+                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{clients.length + invoices.length + quotations.length}</p>
+                </div>
+                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
+                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Calendar Goals</p>
+                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{dailyGoals.length}</p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] rowina-mono text-zinc-500">
+                <span>
+                  LAST AUTO-SAVE: {lastAutoSaveAt ? format(parseISO(lastAutoSaveAt), 'MMM dd, HH:mm:ss') : 'ACTIVE'}
+                </span>
+                <span>
+                  LAST EXPORTED FILE: {lastBackupAt ? format(parseISO(lastBackupAt), 'MMM dd, yyyy HH:mm') : 'NOT EXPORTED YET'}
+                </span>
+              </div>
+
+              <input
+                ref={backupFileInputRef}
+                type="file"
+                accept=".json,application/json"
+                className="hidden"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  e.target.value = '';
+                  if (file) {
+                    handleRestoreBackupFile(file);
+                  }
+                }}
+              />
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <button
+                  type="button"
+                  onClick={handleExportFullBackup}
+                  className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase rowina-pill-active flex items-center justify-center gap-2 cursor-pointer"
+                >
+                  <Download size={15} /> SAVE &amp; EXPORT FULL BACKUP (.JSON)
+                </button>
+                <button
+                  type="button"
+                  disabled={isRestoringBackup}
+                  onClick={() => backupFileInputRef.current?.click()}
+                  className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase border border-zinc-700 bg-rowina-black text-white hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
+                >
+                  <Upload size={15} /> {isRestoringBackup ? 'RESTORING...' : 'RESTORE FROM BACKUP (.JSON)'}
+                </button>
+              </div>
             </div>
 
             <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-8">
@@ -6729,7 +7506,7 @@ export default function App() {
                 onClick={() => {
                   closeAllModals();
                   setEditingStaff(null);
-                  setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
+                  setStaffForm(safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm()));
                   setIsStaffModalOpen(true);
                 }}
                 className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
@@ -6775,7 +7552,7 @@ export default function App() {
                           onClick={() => {
                             closeAllModals();
                             setEditingStaff(null);
-                            setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
+                            setStaffForm(safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm()));
                             setIsStaffModalOpen(true);
                           }}
                           className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold cursor-pointer active:scale-95 transition-transform"
@@ -6895,7 +7672,8 @@ export default function App() {
                 type="button"
                 onClick={() => {
                   closeAllModals();
-                  setStoreForm({ name: '', location: '' });
+                  setEditingStore(null);
+                  setStoreForm(safeStorage.getJSON('rowina_draft_store', getDefaultStoreForm()));
                   setIsStoreModalOpen(true);
                 }}
                 className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
@@ -6918,7 +7696,8 @@ export default function App() {
                     type="button"
                     onClick={() => {
                       closeAllModals();
-                      setStoreForm({ name: '', location: '' });
+                      setEditingStore(null);
+                      setStoreForm(safeStorage.getJSON('rowina_draft_store', getDefaultStoreForm()));
                       setIsStoreModalOpen(true);
                     }}
                     className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold cursor-pointer active:scale-95 transition-transform"
@@ -7348,21 +8127,44 @@ export default function App() {
               transition={{ type: "spring", damping: 25, stiffness: 350 }}
               className="relative bg-rowina-gray border border-zinc-800 w-full max-w-md rounded-[2.5rem] p-10 shadow-2xl"
             >
-              <div className="flex justify-between items-center mb-8">
+              <div className="flex justify-between items-center mb-8 gap-2">
                 <h3 className="text-2xl font-bold rowina-title">
                   {isProductModalOpen ? (editingProduct ? 'EDIT STOCK' : 'NEW STOCK') : 
                    isSaleModalOpen ? 'ADD SALE' : 
                    isExpenseModalOpen ? 'ADD EXPENSE' : 
                    isRestockModalOpen ? 'RESTOCK STOCK' : 
                    isAlertModalOpen ? 'NEW ALERT' : 
-                   isClientModalOpen ? 'NEW CLIENT' : 
+                   isClientModalOpen ? (editingClient ? 'EDIT CLIENT' : 'NEW CLIENT') : 
                    isStaffModalOpen ? (editingStaff ? 'EDIT STAFF' : 'NEW STAFF') : 
                    isStoreModalOpen ? (editingStore ? 'EDIT STORE' : 'NEW STORE') : 
                    isQuotationModalOpen ? 'NEW QUOTE' :
                    isInvoiceModalOpen ? 'NEW INVOICE' :
                    isSupportModalOpen ? 'SUPPORT' : 'ADJUST DEBT'}
                 </h3>
-                <button type="button" onClick={closeAllModals} className="text-zinc-500 hover:text-white"><X size={24} /></button>
+                <div className="flex items-center gap-3">
+                  {!editingProduct && !editingClient && !editingStaff && !editingStore && !isSupportModalOpen && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (isProductModalOpen) { setProductForm(getDefaultProductForm()); safeStorage.remove('rowina_draft_product'); }
+                        if (isSaleModalOpen) { setSaleForm(getDefaultSaleForm()); safeStorage.remove('rowina_draft_sale'); }
+                        if (isExpenseModalOpen) { setExpenseForm(getDefaultExpenseForm()); safeStorage.remove('rowina_draft_expense'); }
+                        if (isRestockModalOpen) { setRestockForm(getDefaultRestockForm()); safeStorage.remove('rowina_draft_restock'); }
+                        if (isAlertModalOpen) { setAlertForm(getDefaultAlertForm()); safeStorage.remove('rowina_draft_alert'); }
+                        if (isClientModalOpen) { setClientForm(getDefaultClientForm()); safeStorage.remove('rowina_draft_client'); }
+                        if (isClientTransactionModalOpen) { setClientTransactionForm(getDefaultClientTransactionForm()); safeStorage.remove('rowina_draft_client_tx'); }
+                        if (isQuotationModalOpen) { setQuotationForm(getDefaultQuotationForm()); safeStorage.remove('rowina_draft_quotation'); }
+                        if (isInvoiceModalOpen) { setInvoiceForm(getDefaultInvoiceForm()); safeStorage.remove('rowina_draft_invoice'); }
+                        if (isStaffModalOpen) { setStaffForm(getDefaultStaffForm()); safeStorage.remove('rowina_draft_staff'); }
+                        if (isStoreModalOpen) { setStoreForm(getDefaultStoreForm()); safeStorage.remove('rowina_draft_store'); }
+                      }}
+                      className="text-[9px] rowina-mono text-zinc-500 hover:text-rose-400 uppercase cursor-pointer"
+                    >
+                      CLEAR DRAFT
+                    </button>
+                  )}
+                  <button type="button" onClick={closeAllModals} className="text-zinc-500 hover:text-white"><X size={24} /></button>
+                </div>
               </div>
               
               <div className="space-y-6 max-h-[60vh] overflow-y-auto pr-2 custom-scrollbar">
@@ -8337,6 +9139,14 @@ export default function App() {
         products={products}
         onClose={() => setIsQrScannerOpen(false)}
         onProductMatched={handleQrProductMatched}
+      />
+
+      <QrLabelSheetModal
+        isOpen={isQrLabelSheetOpen}
+        onClose={() => setIsQrLabelSheetOpen(false)}
+        products={products}
+        f={f}
+        storeName={selectedStoreId === 'ALL' ? 'All Stores' : stores.find(s => s.id === selectedStoreId)?.name}
       />
 
       {/* Confirmation Modal */}

@@ -211,3 +211,26 @@ html.light .bg-rowina-blue.text-black {
   -ms-overflow-style: none;
   scrollbar-width: none;
 }
+
+@media print {
+  @page {
+    size: A4 portrait;
+    margin: 10mm;
+  }
+
+  html, body {
+    background: #ffffff !important;
+    color: #050505 !important;
+  }
+
+  #root {
+    display: none !important;
+  }
+
+  .rowina-print-sheet {
+    display: block !important;
+    width: 100% !important;
+    background: #ffffff !important;
+    color: #050505 !important;
+  }
+}
