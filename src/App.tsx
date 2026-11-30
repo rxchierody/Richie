@@ -49,9 +49,14 @@ import {
   BellOff,
   Volume2,
   VolumeX,
-  Upload
+  Upload,
+  Sun,
+  Moon,
+  Target,
+  History,
+  Save,
+  QrCode
 } from 'lucide-react';
-import { GoogleGenAI } from "@google/genai";
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import { motion, AnimatePresence } from 'motion/react';
@@ -92,11 +97,13 @@ import {
   isToday,
   isValid
 } from 'date-fns';
-import { Product, Sale, Expense, ExpenseCategory, PaymentMethod, AlertRule, TriggeredAlert, AlertType, Restock, UserRole, Client, ClientTransaction, Store, UserProfile, Quotation, Invoice, DocumentItem } from './types';
+import { Product, Sale, Expense, ExpenseCategory, PaymentMethod, AlertRule, TriggeredAlert, AlertType, Restock, UserRole, Client, ClientTransaction, Store, UserProfile, Quotation, Invoice, DocumentItem, DailySalesGoal } from './types';
 import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES } from './lib/utils';
 import { auth, db } from './firebase';
 import CsvStockImportModal from './components/CsvStockImportModal';
 import { CsvPreviewRow } from './lib/csvStockImport';
+import QrScannerModal, { QrScanActionMode } from './components/QrScannerModal';
+import ProductQrLabelCard from './components/ProductQrLabelCard';
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
@@ -105,6 +112,8 @@ import {
   signInWithEmailAndPassword,
   createUserWithEmailAndPassword,
   sendPasswordResetEmail,
+  EmailAuthProvider,
+  linkWithCredential,
   RecaptchaVerifier,
   signInWithPhoneNumber,
   updateProfile
@@ -127,7 +136,7 @@ import {
   Timestamp
 } from 'firebase/firestore';
 
-type Tab = 'portfolio' | 'store' | 'clients' | 'calendar' | 'documents' | 'reports' | 'alerts' | 'staff' | 'stores' | 'security' | 'help' | 'subscription';
+type Tab = 'portfolio' | 'history' | 'store' | 'clients' | 'calendar' | 'documents' | 'reports' | 'alerts' | 'staff' | 'stores' | 'security' | 'help' | 'subscription';
 type TimePeriod = 'daily' | 'weekly' | 'monthly' | 'yearly';
 
 enum OperationType {
@@ -409,20 +418,6 @@ const safeStorage = {
   }
 };
 
-const getGeminiApiKey = (): string => {
-  try {
-    const viteEnv = typeof import.meta !== 'undefined' ? (import.meta as any).env : undefined;
-    const fromVite = viteEnv?.VITE_GEMINI_API_KEY || viteEnv?.VITE_API_KEY || '';
-    const fromProcess =
-      typeof process !== 'undefined' && process.env
-        ? process.env.GEMINI_API_KEY || process.env.API_KEY || ''
-        : '';
-    return String(fromVite || fromProcess || '').trim();
-  } catch {
-    return '';
-  }
-};
-
 export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
@@ -437,21 +432,14 @@ export default function App() {
   const [emailForm, setEmailForm] = useState({ email: '', password: '', username: '' });
   const [showAuthScreen, setShowAuthScreen] = useState(true);
   const [loginError, setLoginError] = useState<string | null>(null);
+  const [showCredentialHelpActions, setShowCredentialHelpActions] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
   const [isForgotPassword, setIsForgotPassword] = useState(false);
   const [resetSent, setResetSent] = useState(false);
-  
-  // 2FA Auth State
-  const [requiresOtp, setRequiresOtp] = useState(false);
-  const [otpToken, setOtpToken] = useState('');
-  const [pendingUser, setPendingUser] = useState<any>(null);
+  const [linkPasswordValue, setLinkPasswordValue] = useState('');
+  const [linkPasswordStatus, setLinkPasswordStatus] = useState<{ type: 'error' | 'success'; text: string } | null>(null);
+  const [isLinkingPassword, setIsLinkingPassword] = useState(false);
 
-  // OTP Setup State
-  const [otpSetupStep, setOtpSetupStep] = useState<'INITIAL' | 'QR' | 'VERIFY'>('INITIAL');
-  const [otpQrCode, setOtpQrCode] = useState('');
-  const [otpSecretRaw, setOtpSecretRaw] = useState('');
-  const [otpVerifyError, setOtpVerifyError] = useState('');
-  
   const [activeTab, setActiveTab] = useState<Tab>('portfolio');
   const [selectedPlan, setSelectedPlan] = useState<string | null>(null);
   const [billingCycle, setBillingCycle] = useState<'1' | '3' | '6' | '12'>('1');
@@ -461,6 +449,17 @@ export default function App() {
   const [userRole, setUserRole] = useState<UserRole>('employee');
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [currencyCode, setCurrencyCode] = useState(() => safeStorage.get('rowina_currency', 'USD'));
+  const [dailySalesGoal, setDailySalesGoal] = useState<string>(() => safeStorage.get('rowina_daily_sales_goal', ''));
+  const [dailyGoals, setDailyGoals] = useState<DailySalesGoal[]>(() => safeStorage.getJSON('rowina_daily_sales_goals', []));
+  const [calendarGoalInput, setCalendarGoalInput] = useState<string>('');
+  const [isSavingGoal, setIsSavingGoal] = useState(false);
+  const [historyDate, setHistoryDate] = useState<string>(() => format(new Date(), 'yyyy-MM-dd'));
+  const [historyFilter, setHistoryFilter] = useState<'ALL' | 'ACTIVITY' | 'DOCUMENTS'>('ALL');
+  const [theme, setTheme] = useState<'dark' | 'light'>(() => {
+    const saved = safeStorage.get('rowina_theme', 'dark');
+    return saved === 'light' ? 'light' : 'dark';
+  });
+  const toggleTheme = () => setTheme(prev => (prev === 'dark' ? 'light' : 'dark'));
   const f = (amount: number) => formatCurrency(amount, currencyCode);
 
   const [appLockConfig, setAppLockConfig] = useState<{
@@ -485,6 +484,22 @@ export default function App() {
   useEffect(() => {
     safeStorage.set('rowina_currency', currencyCode);
   }, [currencyCode]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_daily_sales_goal', dailySalesGoal);
+  }, [dailySalesGoal]);
+
+  useEffect(() => {
+    safeStorage.set('rowina_theme', theme);
+    if (typeof document !== 'undefined') {
+      document.documentElement.classList.toggle('light', theme === 'light');
+      document.documentElement.setAttribute('data-theme', theme);
+      const themeMeta = document.querySelector('meta[name="theme-color"]');
+      if (themeMeta) {
+        themeMeta.setAttribute('content', theme === 'light' ? '#f4f6f9' : '#050505');
+      }
+    }
+  }, [theme]);
 
   useEffect(() => {
     const handleVisibilityChange = () => {
@@ -522,6 +537,8 @@ export default function App() {
 
   const [isProductModalOpen, setIsProductModalOpen] = useState(false);
   const [isCsvImportModalOpen, setIsCsvImportModalOpen] = useState(false);
+  const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
+  const [qrScannerMode, setQrScannerMode] = useState<QrScanActionMode>('sale');
   const [isSaleModalOpen, setIsSaleModalOpen] = useState(false);
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(false);
@@ -540,6 +557,7 @@ export default function App() {
   const [editingStore, setEditingStore] = useState<Store | null>(null);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string>('');
+  const [isPortfolioBreakdownOpen, setIsPortfolioBreakdownOpen] = useState(false);
   
   const [productForm, setProductForm] = useState<Partial<Product>>({ 
     name: '', 
@@ -605,7 +623,7 @@ export default function App() {
   const [staffSearch, setStaffSearch] = useState('');
   const [alertsSearch, setAlertsSearch] = useState('');
 
-  const [staff, setStaff] = useState<{ id: string; email: string; role: UserRole; displayName?: string }[]>([]);
+  const [staff, setStaff] = useState<UserProfile[]>([]);
 
   // PWA Install Logic
   const [deferredPrompt, setDeferredPrompt] = useState<any>(null);
@@ -650,6 +668,53 @@ export default function App() {
       setShowInstallButton(false);
     }
     setDeferredPrompt(null);
+  };
+
+  const closeAllModals = () => {
+    setIsProductModalOpen(false);
+    setIsCsvImportModalOpen(false);
+    setIsQrScannerOpen(false);
+    setIsSaleModalOpen(false);
+    setIsExpenseModalOpen(false);
+    setIsRestockModalOpen(false);
+    setIsAlertModalOpen(false);
+    setIsClientModalOpen(false);
+    setIsClientTransactionModalOpen(false);
+    setIsStaffModalOpen(false);
+    setIsStoreModalOpen(false);
+    setIsSupportModalOpen(false);
+    setIsQuotationModalOpen(false);
+    setIsInvoiceModalOpen(false);
+    setEditingProduct(null);
+    setEditingClient(null);
+    setEditingStaff(null);
+    setEditingStore(null);
+    setModalSearch('');
+  };
+
+  const handleQrProductMatched = (product: Product, mode: QrScanActionMode) => {
+    closeAllModals();
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    if (mode === 'sale') {
+      setSaleForm({
+        date: todayStr,
+        productId: product.id,
+        quantity: 1,
+        discount: undefined,
+        paymentMethod: 'Cash'
+      });
+      setIsSaleModalOpen(true);
+      setGlobalSuccess(`Scanned "${product.name}" for sale.`);
+    } else {
+      setRestockForm({
+        date: todayStr,
+        productId: product.id,
+        quantity: 1,
+        unitCost: product.buyingPrice
+      });
+      setIsRestockModalOpen(true);
+      setGlobalSuccess(`Scanned "${product.name}" for restock.`);
+    }
   };
 
   const requireAuth = (action: () => void) => {
@@ -709,49 +774,81 @@ export default function App() {
           unsubscribeProfile = onSnapshot(userDocRef, async (userDoc) => {
             if (userDoc.exists()) {
               const data = userDoc.data() as UserProfile;
-              const effectiveRole = isOwnerAdmin ? 'executive' : data.role;
-              setUserProfile({ ...data, role: effectiveRole, id: userDoc.id });
+              const effectiveRole: UserRole = isOwnerAdmin ? 'executive' : (data.role || 'executive');
+              const effectiveOwnerId = data.ownerId || (effectiveRole === 'executive' ? currentUser.uid : undefined);
+              setUserProfile({ ...data, role: effectiveRole, ownerId: effectiveOwnerId, id: userDoc.id });
               setUserRole(effectiveRole);
+
+              const backfillUpdates: Record<string, any> = {};
               if (isOwnerAdmin && data.role !== 'executive') {
-                updateDoc(userDocRef, { role: 'executive' }).catch(err => console.warn("Failed to update admin role:", err));
+                backfillUpdates.role = 'executive';
               }
+              if (!data.ownerId && effectiveRole === 'executive') {
+                backfillUpdates.ownerId = currentUser.uid;
+              }
+              if (Object.keys(backfillUpdates).length > 0) {
+                updateDoc(userDocRef, backfillUpdates).catch(err => console.warn("Failed to backfill user profile:", err));
+              }
+
               if (effectiveRole === 'employee' && activeTab === 'portfolio') {
-                setActiveTab('sales');
+                setActiveTab('store');
               }
             } else {
               // Check if pre-authorized email configuration exists
               let emailDocData: UserProfile | null = null;
-              try {
-                const emailDoc = await getDoc(emailDocRef);
-                if (emailDoc.exists()) {
-                  emailDocData = emailDoc.data() as UserProfile;
+              if (currentUser.email) {
+                try {
+                  const emailDoc = await getDoc(emailDocRef);
+                  if (emailDoc.exists()) {
+                    emailDocData = emailDoc.data() as UserProfile;
+                  }
+                } catch {
+                  // Email pre-auth doc check is optional
                 }
-              } catch {
-                // Email pre-auth doc check is optional
               }
 
               const role: UserRole = isOwnerAdmin ? 'executive' : (emailDocData?.role || 'executive');
               const displayName = emailDocData?.displayName || currentUser.displayName || '';
-              const assignedStoreIds = emailDocData?.assignedStoreIds || [];
-              const ownerId = emailDocData?.ownerId;
+              const assignedStoreIds = Array.isArray(emailDocData?.assignedStoreIds) ? emailDocData.assignedStoreIds : [];
+              const resolvedOwnerId = emailDocData?.ownerId || (role === 'executive' ? currentUser.uid : undefined);
               const tempPassword = emailDocData?.tempPassword;
 
-              if (emailDocData) {
-                deleteDoc(emailDocRef).catch(() => {});
+              // Omit undefined properties so Firestore setDoc never rejects the write
+              const profilePayload: Record<string, any> = {
+                email: currentUser.email || '',
+                role,
+                displayName,
+                assignedStoreIds,
+                notificationsEnabled: true,
+                lowStockSoundEnabled: true
+              };
+              if (resolvedOwnerId) {
+                profilePayload.ownerId = resolvedOwnerId;
+              }
+              if (tempPassword) {
+                profilePayload.tempPassword = tempPassword;
               }
 
               const newProfile: UserProfile = {
                 id: currentUser.uid,
-                email: currentUser.email || '',
-                role: role,
-                displayName: displayName,
-                assignedStoreIds: assignedStoreIds,
-                ownerId: ownerId || (role === 'executive' ? currentUser.uid : undefined),
-                tempPassword: tempPassword,
-                notificationsEnabled: true
+                email: profilePayload.email,
+                role,
+                displayName,
+                assignedStoreIds,
+                ownerId: resolvedOwnerId,
+                tempPassword,
+                notificationsEnabled: true,
+                lowStockSoundEnabled: true
               };
 
-              await setDoc(userDocRef, newProfile).catch(err => console.warn("Failed to create initial user profile:", err));
+              try {
+                await setDoc(userDocRef, profilePayload);
+                if (emailDocData && currentUser.email) {
+                  deleteDoc(emailDocRef).catch(() => {});
+                }
+              } catch (err) {
+                console.warn("Failed to create initial user profile:", err);
+              }
               setUserProfile(newProfile);
               setUserRole(role);
             }
@@ -794,23 +891,19 @@ export default function App() {
     }
   }, [user]);
 
+  const accountOwnerId = userProfile?.ownerId || user?.uid || '';
+  const assignedStoreIdsKey = (userProfile?.assignedStoreIds || []).join(',');
+  const isProfileLoaded = Boolean(userProfile);
+
   // Firestore Real-time Sync
   useEffect(() => {
     if (!isAuthReady || !user?.uid) return;
 
-    const accountId = userProfile?.ownerId || user?.uid;
+    const accountId = accountOwnerId || user.uid;
+    const isOwnerAdmin = user.email?.toLowerCase() === 'richielwondo434@gmail.com';
+    const assignedStoreIds = assignedStoreIdsKey ? assignedStoreIdsKey.split(',').filter(Boolean) : [];
 
-    const unsubStores = onSnapshot(query(collection(db, 'stores'), where('userId', '==', accountId)), (snapshot) => {
-      let storesData = snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Store));
-      
-      // Filter stores for non-executives
-      if (userRole !== 'executive' && userProfile?.assignedStoreIds) {
-        storesData = storesData.filter(s => userProfile.assignedStoreIds?.includes(s.id));
-      }
-      
-      setStores(storesData);
-      
-      // If the selected store was deleted, or if no store is selected and we have stores
+    const syncSelectedStore = (storesData: Store[]) => {
       if (selectedStoreId !== 'ALL') {
         if (!storesData.find(s => s.id === selectedStoreId)) {
           setSelectedStoreId(storesData.length > 0 ? storesData[0].id : 'ALL');
@@ -818,18 +911,61 @@ export default function App() {
       } else if (userRole !== 'executive' && storesData.length > 0) {
         setSelectedStoreId(storesData[0].id);
       }
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'stores'));
+    };
+
+    let unsubStores: () => void = () => {};
+    if (userRole === 'executive') {
+      const targetOwnerIds = accountId && accountId !== user.uid ? [accountId, user.uid] : [user.uid];
+      const storeQuery = targetOwnerIds.length > 1
+        ? query(collection(db, 'stores'), where('userId', 'in', targetOwnerIds))
+        : query(collection(db, 'stores'), where('userId', '==', targetOwnerIds[0]));
+
+      unsubStores = onSnapshot(storeQuery, (snapshot) => {
+        const storesData = snapshot.docs
+          .map(d => ({ ...d.data(), id: d.id } as Store))
+          .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+        setStores(storesData);
+        syncSelectedStore(storesData);
+      }, (err) => {
+        const msg = handleFirestoreError(err, OperationType.LIST, 'stores');
+        if (msg.toLowerCase().includes('permission')) {
+          setGlobalError("Unable to sync stores (permission check). Refresh or sign in again.");
+        }
+      });
+    } else if (assignedStoreIds.length > 0) {
+      // Employees only have read access to their assigned store documents (get per storeId)
+      const storeMap = new Map<string, Store>();
+      const storeUnsubs = assignedStoreIds.map(storeId =>
+        onSnapshot(doc(db, 'stores', storeId), (docSnap) => {
+          if (docSnap.exists()) {
+            storeMap.set(storeId, { ...docSnap.data(), id: docSnap.id } as Store);
+          } else {
+            storeMap.delete(storeId);
+          }
+          const storesData = Array.from(storeMap.values())
+            .sort((a, b) => (a.createdAt || '').localeCompare(b.createdAt || ''));
+          setStores(storesData);
+          syncSelectedStore(storesData);
+        }, (err) => handleFirestoreError(err, OperationType.GET, `stores/${storeId}`))
+      );
+      unsubStores = () => storeUnsubs.forEach(u => u());
+    } else {
+      setStores([]);
+    }
 
     const getQuery = (colName: string) => {
-      let baseQuery = query(collection(db, colName), where('userId', '==', accountId));
+      const targetOwnerIds = accountId && accountId !== user.uid ? [accountId, user.uid] : [accountId];
+      let baseQuery = userRole === 'executive' && targetOwnerIds.length > 1
+        ? query(collection(db, colName), where('userId', 'in', targetOwnerIds))
+        : query(collection(db, colName), where('userId', '==', accountId));
       if (selectedStoreId !== 'ALL') {
         return query(baseQuery, where('storeId', '==', selectedStoreId));
       }
       // If non-executive and ALL is selected, we must filter by assigned stores to satisfy rules and requirements
-      if (userRole !== 'executive' && userProfile?.assignedStoreIds && Array.isArray(userProfile.assignedStoreIds)) {
-        if (userProfile.assignedStoreIds.length > 0) {
+      if (userRole !== 'executive') {
+        if (assignedStoreIds.length > 0) {
           // Firebase 'in' operator supports up to 30 values
-          const limitedStoreIds = userProfile.assignedStoreIds.slice(0, 30);
+          const limitedStoreIds = assignedStoreIds.slice(0, 30);
           return query(baseQuery, where('storeId', 'in', limitedStoreIds));
         } else {
           // No stores assigned, return a query that will yield no results for storeId
@@ -841,15 +977,30 @@ export default function App() {
 
     const unsubProducts = onSnapshot(getQuery('products'), (snapshot) => {
       setProducts(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Product)));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'products'));
+    }, (err) => {
+      const msg = handleFirestoreError(err, OperationType.LIST, 'products');
+      if (msg.toLowerCase().includes('permission')) {
+        setGlobalError("Unable to sync products (permission check). Refresh or sign in again.");
+      }
+    });
 
     const unsubSales = onSnapshot(getQuery('sales'), (snapshot) => {
       setSales(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Sale)));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'sales'));
+    }, (err) => {
+      const msg = handleFirestoreError(err, OperationType.LIST, 'sales');
+      if (msg.toLowerCase().includes('permission')) {
+        setGlobalError("Unable to sync sales (permission check). Refresh or sign in again.");
+      }
+    });
 
     const unsubExpenses = onSnapshot(getQuery('expenses'), (snapshot) => {
       setExpenses(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Expense)));
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'expenses'));
+    }, (err) => {
+      const msg = handleFirestoreError(err, OperationType.LIST, 'expenses');
+      if (msg.toLowerCase().includes('permission')) {
+        setGlobalError("Unable to sync expenses (permission check). Refresh or sign in again.");
+      }
+    });
 
     const unsubRestocks = onSnapshot(getQuery('restocks'), (snapshot) => {
       setRestocks(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as Restock)));
@@ -879,22 +1030,32 @@ export default function App() {
       setTriggeredAlerts(snapshot.docs.map(doc => ({ ...doc.data(), id: doc.id } as TriggeredAlert)));
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'triggeredAlerts'));
 
-    const unsubStaff = onSnapshot(query(collection(db, 'users'), where('ownerId', '==', accountId)), (snapshot) => {
-      setStaff(snapshot.docs
-        .map(doc => ({ ...doc.data(), id: doc.id } as any))
-        .filter(s => s.id !== user.uid)
-      );
-    }, (err) => handleFirestoreError(err, OperationType.LIST, 'users'));
+    const unsubDailyGoals = onSnapshot(getQuery('dailySalesGoals'), (snapshot) => {
+      setDailyGoals(snapshot.docs.map(d => ({ ...d.data(), id: d.id } as DailySalesGoal)));
+    }, (err) => handleFirestoreError(err, OperationType.LIST, 'dailySalesGoals'));
 
-    const unsubProfile = onSnapshot(doc(db, 'users', user.uid), (snapshot) => {
-      if (snapshot.exists()) {
-        const data = snapshot.data() as UserProfile;
-        setUserProfile({ ...data, id: snapshot.id });
-        if (data.role) {
-          setUserRole(data.role);
+    let unsubStaff: () => void = () => {};
+    if (userRole === 'executive' && (isProfileLoaded || isOwnerAdmin)) {
+      const targetOwnerIds = accountId && accountId !== user.uid ? [accountId, user.uid] : [user.uid];
+      const staffQuery = targetOwnerIds.length > 1
+        ? query(collection(db, 'users'), where('ownerId', 'in', targetOwnerIds))
+        : query(collection(db, 'users'), where('ownerId', '==', targetOwnerIds[0]));
+
+      unsubStaff = onSnapshot(staffQuery, (snapshot) => {
+        const userEmailLower = (user.email || '').toLowerCase();
+        setStaff(snapshot.docs
+          .map(d => ({ ...d.data(), id: d.id } as UserProfile))
+          .filter(s => s.id !== user.uid && (s.email || '').toLowerCase() !== userEmailLower)
+        );
+      }, (err) => {
+        const msg = handleFirestoreError(err, OperationType.LIST, 'users');
+        if (msg.toLowerCase().includes('permission')) {
+          setGlobalError("Unable to sync staff list (permission check). Refresh or sign in again.");
         }
-      }
-    }, (err) => handleFirestoreError(err, OperationType.GET, `users/${user.uid}`));
+      });
+    } else if (userRole !== 'executive') {
+      setStaff([]);
+    }
 
     return () => {
       unsubStores();
@@ -908,10 +1069,102 @@ export default function App() {
       unsubTransactions();
       unsubAlerts();
       unsubTriggered();
+      unsubDailyGoals();
       unsubStaff();
-      unsubProfile();
     };
-  }, [isAuthReady, user, selectedStoreId, userRole, userProfile]);
+  }, [isAuthReady, user?.uid, selectedStoreId, userRole, accountOwnerId, assignedStoreIdsKey, isProfileLoaded]);
+
+  useEffect(() => {
+    safeStorage.setJSON('rowina_daily_sales_goals', dailyGoals);
+  }, [dailyGoals]);
+
+  const getGoalAmountForDate = (dateStr: string): number => {
+    const goalsForDate = dailyGoals.filter(g => g.date === dateStr);
+    if (goalsForDate.length === 0) return 0;
+    if (selectedStoreId !== 'ALL') {
+      const storeGoal = goalsForDate.find(g => g.storeId === selectedStoreId);
+      return storeGoal ? Number(storeGoal.targetAmount) || 0 : 0;
+    }
+    const allGoal = goalsForDate.find(g => g.storeId === 'ALL');
+    if (allGoal) return Number(allGoal.targetAmount) || 0;
+    return round(goalsForDate.reduce((sum, g) => sum + (Number(g.targetAmount) || 0), 0));
+  };
+
+  useEffect(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedTodayGoal = getGoalAmountForDate(todayStr);
+    if (savedTodayGoal > 0) {
+      setDailySalesGoal(String(savedTodayGoal));
+    }
+  }, [dailyGoals, selectedStoreId]);
+
+  useEffect(() => {
+    const dateStr = format(selectedDate, 'yyyy-MM-dd');
+    const savedDateGoal = getGoalAmountForDate(dateStr);
+    setCalendarGoalInput(savedDateGoal > 0 ? String(savedDateGoal) : '');
+  }, [selectedDate, dailyGoals, selectedStoreId]);
+
+  const saveDailyGoalToCalendar = async (dateStr: string, amountStr: string) => {
+    if (isSavingGoal) return;
+    const trimmed = amountStr.trim();
+    const numericVal = trimmed === '' ? 0 : Number(trimmed);
+    if (isNaN(numericVal) || numericVal < 0) {
+      setGlobalError("Daily sales goal must be 0 or greater.");
+      return;
+    }
+
+    setIsSavingGoal(true);
+    setGlobalError(null);
+    const storeKey = selectedStoreId || 'ALL';
+    const ownerId = accountOwnerId || user?.uid || 'local';
+    const safeGoalId = `${ownerId}_${storeKey}_${dateStr}`.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 128);
+
+    try {
+      if (trimmed === '' || numericVal === 0) {
+        setDailyGoals(prev => prev.filter(g => !(g.date === dateStr && g.storeId === storeKey)));
+        if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
+          setDailySalesGoal('');
+        }
+        if (user?.uid) {
+          try {
+            await withTimeout(deleteDoc(doc(db, 'dailySalesGoals', safeGoalId)), 8000, "Removing goal timed out.");
+          } catch (delErr: any) {
+            if (!String(delErr?.code || '').includes('not-found')) {
+              throw delErr;
+            }
+          }
+        }
+        setGlobalSuccess(`Cleared sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')}.`);
+      } else {
+        const goalRecord: DailySalesGoal = {
+          id: safeGoalId,
+          userId: ownerId,
+          storeId: storeKey,
+          date: dateStr,
+          targetAmount: round(numericVal),
+          updatedAt: new Date().toISOString()
+        };
+        setDailyGoals(prev => [
+          ...prev.filter(g => !(g.id === safeGoalId || (g.date === dateStr && g.storeId === storeKey))),
+          goalRecord
+        ]);
+        if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
+          setDailySalesGoal(String(round(numericVal)));
+        }
+        if (user?.uid) {
+          const { id: _ignoredId, ...payload } = goalRecord;
+          await withTimeout(setDoc(doc(db, 'dailySalesGoals', safeGoalId), payload), 8000, "Saving goal timed out.");
+        }
+        setGlobalSuccess(`Sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')} saved to Calendar.`);
+      }
+    } catch (err) {
+      const rawMsg = err instanceof Error ? err.message : "Failed to save daily sales goal";
+      setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied saving daily sales goal." : rawMsg);
+      handleFirestoreError(err, OperationType.WRITE, 'dailySalesGoals');
+    } finally {
+      setIsSavingGoal(false);
+    }
+  };
 
   // Test Connection
   useEffect(() => {
@@ -941,6 +1194,8 @@ export default function App() {
         return d >= startDate && d <= endDate;
       });
 
+      const grossSales = round(periodSales.reduce((acc, sale) => acc + (sale.quantity * sale.sellingPrice), 0));
+      const totalDiscounts = round(periodSales.reduce((acc, sale) => acc + (sale.discount || 0), 0));
       const revenue = round(periodSales.reduce((acc, sale) => acc + (sale.quantity * sale.sellingPrice - sale.discount), 0));
       const cogs = round(periodSales.reduce((acc, sale) => {
         const buyingPrice = sale.buyingPrice ?? products.find(p => p.id === sale.productId)?.buyingPrice ?? 0;
@@ -951,7 +1206,60 @@ export default function App() {
       const netProfit = round(grossProfit - totalExpenses);
       const margin = revenue > 0 ? round((netProfit / revenue) * 100) : 0;
 
-      return { revenue, grossProfit, totalExpenses, netProfit, margin };
+      const paymentTotals = new Map<string, { total: number; count: number }>();
+      periodSales.forEach(sale => {
+        const method = sale.paymentMethod || 'Cash';
+        const saleTotal = sale.quantity * sale.sellingPrice - sale.discount;
+        const existing = paymentTotals.get(method) || { total: 0, count: 0 };
+        paymentTotals.set(method, {
+          total: round(existing.total + saleTotal),
+          count: existing.count + 1
+        });
+      });
+      const paymentBreakdown = Array.from(paymentTotals.entries())
+        .map(([method, data]) => ({ method, ...data }))
+        .sort((a, b) => b.total - a.total);
+
+      const expenseCategoryTotals = new Map<string, { total: number; count: number }>();
+      periodExpenses.forEach(exp => {
+        const category = exp.category || 'Other';
+        const existing = expenseCategoryTotals.get(category) || { total: 0, count: 0 };
+        expenseCategoryTotals.set(category, {
+          total: round(existing.total + exp.amount),
+          count: existing.count + 1
+        });
+      });
+      const expenseCategoryBreakdown = Array.from(expenseCategoryTotals.entries())
+        .map(([category, data]) => ({ category, ...data }))
+        .sort((a, b) => b.total - a.total);
+
+      const salesCount = periodSales.length;
+      const unitsSold = round(periodSales.reduce((acc, s) => acc + s.quantity, 0));
+      const avgSaleValue = salesCount > 0 ? round(revenue / salesCount) : 0;
+      const expensesCount = periodExpenses.length;
+      const avgExpenseValue = expensesCount > 0 ? round(totalExpenses / expensesCount) : 0;
+      const totalOutflow = round(totalExpenses + cogs);
+
+      return {
+        revenue,
+        grossProfit,
+        totalExpenses,
+        netProfit,
+        margin,
+        breakdown: {
+          grossSales,
+          totalDiscounts,
+          cogs,
+          salesCount,
+          unitsSold,
+          avgSaleValue,
+          expensesCount,
+          avgExpenseValue,
+          totalOutflow,
+          paymentBreakdown,
+          expenseCategoryBreakdown
+        }
+      };
     };
 
     const now = new Date();
@@ -1159,11 +1467,6 @@ export default function App() {
   // Handlers
   const generateAiStockInsights = async () => {
     if (isGeneratingAi) return;
-    const apiKey = getGeminiApiKey();
-    if (!apiKey) {
-      setGlobalError("AI insights require GEMINI_API_KEY or VITE_GEMINI_API_KEY in environment settings.");
-      return;
-    }
 
     const lowStockProducts = products.filter(p => (p.lowStockThreshold !== undefined && p.stockQuantity <= p.lowStockThreshold) || p.stockQuantity <= 5);
     if (lowStockProducts.length === 0) {
@@ -1172,23 +1475,34 @@ export default function App() {
     }
 
     setIsGeneratingAi(true);
+    setGlobalError(null);
     try {
-      const ai = new GoogleGenAI({ apiKey });
-      const productSummary = lowStockProducts.map(p => `- ${p.name}: ${p.stockQuantity} ${p.unit} remaining (Threshold: ${p.lowStockThreshold || 5}). Category: ${p.category}`).join('\n');
-      
-      const prompt = `You are "Rowina AI", a strategic retail analyst. Analyze the following low stock inventory for a business:
-${productSummary}
-
-Provide a concise, strategic advice (max 60 words) on which items to prioritize restock for today based on typical retail importance and the current levels. Sound professional, helpful, and slightly technical. Use a "Strategic Command" tone.`;
-
-      const result = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: prompt,
+      const idToken = user ? await user.getIdToken() : '';
+      const response = await fetch('/api/gemini/stock-insights', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(idToken ? { Authorization: `Bearer ${idToken}` } : {}),
+        },
+        body: JSON.stringify({
+          lowStockProducts: lowStockProducts.map(p => ({
+            name: p.name,
+            stockQuantity: p.stockQuantity,
+            unit: p.unit,
+            lowStockThreshold: p.lowStockThreshold ?? 5,
+            category: p.category,
+          })),
+        }),
       });
+
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) {
+        throw new Error(data?.error || "AI Neural Link failed. Check configuration.");
+      }
 
       const insight = {
         id: Math.random().toString(36).substr(2, 9),
-        text: result.text || "Strategic data stream interrupted. Please retry signal.",
+        text: data?.text || "Strategic data stream interrupted. Please retry signal.",
         type: 'stock' as const,
         timestamp: new Date().toISOString()
       };
@@ -1196,7 +1510,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       setAiInsights(prev => [insight, ...prev].slice(0, 5));
     } catch (err) {
       console.error("AI Generation Error:", err);
-      setGlobalError("AI Neural Link failed. Check configuration.");
+      setGlobalError(err instanceof Error ? err.message : "AI Neural Link failed. Check configuration.");
     } finally {
       setIsGeneratingAi(false);
     }
@@ -1237,15 +1551,17 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         throw new Error("Initial stock exceeds logical limits (max 1,000,000).");
       }
 
-      const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
+      const storeId = selectedStoreId === 'ALL' ? (editingProduct?.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
-      // Remove id from payload to prevent Firestore update errors
-      const { id, ...data } = productForm;
+      const ownerId = accountOwnerId || user?.uid;
+      if (!ownerId) throw new Error("User identity not verified.");
+
       const payload = {
-        ...data,
         name: trimmedName,
-        userId: userProfile?.ownerId || user?.uid,
+        category: ((productForm.category || 'General').trim() || 'General').slice(0, 50),
+        unit: ((productForm.unit || 'pcs').trim() || 'pcs').slice(0, 20),
+        userId: editingProduct?.userId || ownerId,
         storeId,
         stockQuantity: stockQtyVal,
         buyingPrice: buyingPriceVal,
@@ -1256,17 +1572,22 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       if (editingProduct) {
         const docRef = doc(db, 'products', editingProduct.id);
         await withTimeout(updateDoc(docRef, payload), 8000, "Saving product timed out. Please try again.");
+        const updatedId = editingProduct.id;
+        setProducts(prev => prev.map(p => p.id === updatedId ? { ...payload, id: updatedId } as Product : p));
         setEditingProduct(null);
+        setGlobalSuccess(`Product "${trimmedName}" updated.`);
       } else {
         const colRef = collection(db, 'products');
         const newDocRef = doc(colRef);
         await withTimeout(setDoc(newDocRef, payload), 8000, "Creating product timed out. Please try again.");
+        setProducts(prev => [...prev.filter(p => p.id !== newDocRef.id), { ...payload, id: newDocRef.id } as Product]);
+        setGlobalSuccess(`Product "${trimmedName}" added.`);
       }
       setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
       setIsProductModalOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to save product";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to save product";
+      setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied saving product. Check your store access or sign in again." : rawMsg);
       handleFirestoreError(err, editingProduct ? OperationType.UPDATE : OperationType.CREATE, 'products');
     } finally {
       setIsSubmitting(false);
@@ -1439,10 +1760,10 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         throw new Error("Discount cannot exceed total sale value.");
       }
 
-      const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
+      const storeId = selectedStoreId === 'ALL' ? (product.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
       
-      const ownerId = userProfile?.ownerId || user?.uid;
+      const ownerId = product.userId || accountOwnerId || user?.uid;
       if (!ownerId) throw new Error("User identity not verified.");
 
       const batch = writeBatch(db);
@@ -1452,14 +1773,15 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       const buyingPriceValue = Number(product.buyingPrice) || 0;
 
       const saleData = { 
-        ...saleForm, 
         userId: ownerId,
         storeId,
+        date: saleForm.date || format(new Date(), 'yyyy-MM-dd'),
+        productId: product.id,
         quantity: qtyVal,
-        discount: discountVal,
         sellingPrice: sellingPriceValue,
         buyingPrice: buyingPriceValue,
-        paymentMethod: saleForm.paymentMethod || 'Cash'
+        discount: discountVal,
+        paymentMethod: (saleForm.paymentMethod || 'Cash') as PaymentMethod
       };
       
       batch.set(newSaleDocRef, saleData);
@@ -1475,11 +1797,15 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
 
       await withTimeout(batch.commit(), 8000, "Recording sale timed out. Please try again.");
 
+      setSales(prev => [...prev.filter(s => s.id !== newSaleDocRef.id), { ...saleData, id: newSaleDocRef.id } as Sale]);
+      setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
       setSaleForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, discount: undefined, paymentMethod: 'Cash' });
+      setModalSearch('');
       setIsSaleModalOpen(false);
+      setGlobalSuccess(`Sale recorded: ${qtyVal} × ${product.name}.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to add sale";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to add sale";
+      setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording sale. Check your store access or sign in again." : rawMsg);
       handleFirestoreError(err, OperationType.CREATE, 'sales');
     } finally {
       setIsSubmitting(false);
@@ -1510,21 +1836,28 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
+      const ownerId = accountOwnerId || user?.uid;
+      if (!ownerId) throw new Error("User identity not verified.");
+
       const colRef = collection(db, 'expenses');
       const newDocRef = doc(colRef);
-      await withTimeout(setDoc(newDocRef, { 
-        ...expenseForm, 
-        description: trimmedDesc,
-        userId: userProfile?.ownerId || user?.uid,
+      const expenseData = { 
+        userId: ownerId,
         storeId,
+        date: expenseForm.date || format(new Date(), 'yyyy-MM-dd'),
+        description: trimmedDesc,
+        category: (expenseForm.category || 'Other') as ExpenseCategory,
         amount: amountVal
-      }), 8000, "Recording expense timed out. Please try again.");
+      };
+      await withTimeout(setDoc(newDocRef, expenseData), 8000, "Recording expense timed out. Please try again.");
       
+      setExpenses(prev => [...prev.filter(e => e.id !== newDocRef.id), { ...expenseData, id: newDocRef.id } as Expense]);
       setExpenseForm({ date: format(new Date(), 'yyyy-MM-dd'), description: '', category: 'Other', amount: undefined });
       setIsExpenseModalOpen(false);
+      setGlobalSuccess(`Expense "${trimmedDesc}" recorded.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to add expense";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to add expense";
+      setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording expense. Check your store access or sign in again." : rawMsg);
       handleFirestoreError(err, OperationType.CREATE, 'expenses');
     } finally {
       setIsSubmitting(false);
@@ -1556,32 +1889,42 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         throw new Error("Unit cost exceeds logical upper limit.");
       }
 
-      const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
+      const storeId = selectedStoreId === 'ALL' ? (product.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
+
+      const ownerId = product.userId || accountOwnerId || user?.uid;
+      if (!ownerId) throw new Error("User identity not verified.");
 
       const batch = writeBatch(db);
       const colRef = collection(db, 'restocks');
       const newDocRef = doc(colRef);
-      batch.set(newDocRef, { 
-        ...restockForm, 
-        userId: userProfile?.ownerId || user?.uid,
+      const restockData = { 
+        userId: ownerId,
         storeId,
+        date: restockForm.date || format(new Date(), 'yyyy-MM-dd'),
+        productId: product.id,
         quantity: qtyVal,
         unitCost: unitCostVal 
-      });
+      };
+      batch.set(newDocRef, restockData);
       
       const productDocRef = doc(db, 'products', product.id);
+      const newStock = (Number(product.stockQuantity) || 0) + qtyVal;
       batch.update(productDocRef, { 
-        stockQuantity: product.stockQuantity + qtyVal 
+        stockQuantity: newStock 
       });
 
       await withTimeout(batch.commit(), 8000, "Recording restock timed out. Please try again.");
 
+      setRestocks(prev => [...prev.filter(r => r.id !== newDocRef.id), { ...restockData, id: newDocRef.id } as Restock]);
+      setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
       setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, unitCost: undefined });
+      setModalSearch('');
       setIsRestockModalOpen(false);
+      setGlobalSuccess(`Restocked ${qtyVal} × ${product.name}.`);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to add restock";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to add restock";
+      setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording restock. Check your store access or sign in again." : rawMsg);
       handleFirestoreError(err, OperationType.CREATE, 'restocks');
     } finally {
       setIsSubmitting(false);
@@ -2097,80 +2440,12 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
     }
   };
 
-  const handleSetupOtp = async () => {
-    if (!user) return;
-    setIsLoggingIn(true);
-    try {
-      const response = await fetch('/api/otp/generate', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: user.email })
-      });
-      const contentType = response.headers.get('content-type') || '';
-      if (!response.ok || !contentType.includes('application/json')) {
-        throw new Error("2FA backend endpoint is unavailable on static hosting.");
-      }
-      const data = await response.json();
-      setOtpQrCode(data.qrCodeUrl);
-      setOtpSecretRaw(data.encryptedSecret);
-      setOtpSetupStep('QR');
-    } catch (err) {
-      console.error("OTP Setup Failed:", err);
-      setGlobalError(err instanceof Error ? err.message : "2FA setup unavailable.");
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleConfirmOtpSetup = async () => {
-    if (!otpToken || !user) return;
-    setIsLoggingIn(true);
-    setOtpVerifyError('');
-    try {
-      const response = await fetch('/api/otp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: otpToken, encryptedSecret: otpSecretRaw })
-      });
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        throw new Error("2FA verification server unavailable.");
-      }
-      const data = await response.json();
-      if (data.success) {
-        await updateDoc(doc(db, 'users', user.uid), {
-          otpEnabled: true,
-          otpSecret: otpSecretRaw
-        });
-        if (userProfile) setUserProfile({ ...userProfile, otpEnabled: true, otpSecret: otpSecretRaw });
-        setOtpSetupStep('INITIAL');
-        setOtpToken('');
-      } else {
-        setOtpVerifyError(data.error);
-      }
-    } catch (err) {
-      setOtpVerifyError("VERIFICATION FAILED");
-    } finally {
-      setIsLoggingIn(false);
-    }
-  };
-
-  const handleDisableOtp = async () => {
-    if (!user || !userProfile) return;
-    if (!window.confirm("ARE YOU SURE YOU WANT TO DISABLE TWO-FACTOR AUTHENTICATION? THIS REDUCES ACCOUNT SECURITY.")) return;
-    try {
-      await updateDoc(doc(db, 'users', user.uid), {
-        otpEnabled: false,
-        otpSecret: null
-      });
-      setUserProfile({ ...userProfile, otpEnabled: false, otpSecret: undefined });
-    } catch (err) {
-      handleFirestoreError(err, OperationType.UPDATE, 'users');
-    }
-  };
-
   const handleAddStaff = async () => {
     if (isSubmitting) return;
+    if (!user?.uid) {
+      setGlobalError("Please sign in to manage staff.");
+      return;
+    }
 
     // Plan Enforcement: Basic plan limited to 3 staff members
     if (userRole === 'executive' && (userProfile?.plan || 'Free') === 'Basic') {
@@ -2185,6 +2460,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
     try {
       const trimmedDisplayName = (staffForm.displayName || '').trim();
       const trimmedEmail = (staffForm.email || '').trim().toLowerCase();
+      const trimmedTempPassword = (staffForm.tempPassword || '').trim();
       
       if (!trimmedDisplayName) {
         throw new Error("Display name is required.");
@@ -2202,35 +2478,69 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       if (trimmedEmail.length > 100) {
         throw new Error("Email address is too long.");
       }
+      if (trimmedEmail === (user.email || '').toLowerCase() && !editingStaff) {
+        throw new Error("You are already the account executive.");
+      }
+      if (trimmedTempPassword && trimmedTempPassword.length < 6) {
+        throw new Error("Staff password must be at least 6 characters.");
+      }
 
-      const validRoles = ['owner', 'admin', 'employee', 'manager'];
+      const validRoles: UserRole[] = ['executive', 'employee'];
       if (!validRoles.includes(staffForm.role)) {
         throw new Error("Invalid staff role selected.");
       }
 
-      const payload = {
-        ...staffForm,
+      if (!editingStaff && staff.some(s => (s.email || '').toLowerCase() === trimmedEmail)) {
+        throw new Error("This email is already in your staff list. Edit their existing profile instead.");
+      }
+
+      const cleanStoreIds = Array.isArray(staffForm.assignedStoreIds)
+        ? staffForm.assignedStoreIds.filter(Boolean)
+        : [];
+
+      const payload: Record<string, any> = {
         displayName: trimmedDisplayName,
-        email: trimmedEmail
+        email: trimmedEmail,
+        role: staffForm.role,
+        assignedStoreIds: cleanStoreIds
       };
+
+      if (trimmedTempPassword) {
+        payload.tempPassword = trimmedTempPassword;
+      } else if (editingStaff) {
+        payload.tempPassword = null;
+      }
 
       if (editingStaff) {
         const docRef = doc(db, 'users', editingStaff.id);
         await withTimeout(updateDoc(docRef, payload), 8000, "Saving staff details timed out. Please try again.");
+        const updatedId = editingStaff.id;
+        setStaff(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } as UserProfile : s));
         setEditingStaff(null);
+        setGlobalSuccess(`Staff profile updated for ${trimmedDisplayName}.`);
       } else {
         // Use email as ID for pre-authorized staff so they can be found on first login
         const docRef = doc(db, 'users', trimmedEmail);
-        await withTimeout(setDoc(docRef, {
+        const ownerUid = userProfile?.ownerId || user.uid;
+        const newStaffPayload = {
           ...payload,
-          ownerId: userProfile?.ownerId || user?.uid // Link staff to the owner of this account
-        }), 8000, "Pre-authorizing staff member timed out. Please try again.");
+          ownerId: ownerUid // Link staff to the owner of this account
+        };
+        await withTimeout(setDoc(docRef, newStaffPayload), 8000, "Pre-authorizing staff member timed out. Please try again.");
+        setStaff(prev => [
+          ...prev.filter(s => s.id !== trimmedEmail && (s.email || '').toLowerCase() !== trimmedEmail),
+          { ...newStaffPayload, id: trimmedEmail } as UserProfile
+        ]);
+        setGlobalSuccess(`${trimmedDisplayName} authorized as ${staffForm.role === 'executive' ? 'Executive' : 'Staff'}.`);
       }
       setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
       setIsStaffModalOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to save staff";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to save staff";
+      const friendlyMsg = rawMsg.toLowerCase().includes('permission')
+        ? "Permission denied saving staff. Please sign out and sign back in as Executive."
+        : rawMsg;
+      setGlobalError(friendlyMsg);
       handleFirestoreError(err, editingStaff ? OperationType.UPDATE : OperationType.CREATE, 'users');
     } finally {
       setIsSubmitting(false);
@@ -2238,6 +2548,10 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
   };
 
   const handleAddStore = async () => {
+    if (!user?.uid) {
+      setGlobalError("Please sign in to manage stores.");
+      return;
+    }
     const trimmedName = (storeForm.name || '').trim();
     if (!trimmedName) {
       setGlobalError("Store Name is required.");
@@ -2275,21 +2589,35 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       if (editingStore) {
         const docRef = doc(db, 'stores', editingStore.id);
         await withTimeout(updateDoc(docRef, payload), 8000, "Saving store details timed out. Please try again.");
+        const updatedId = editingStore.id;
+        setStores(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } : s));
         setEditingStore(null);
+        setGlobalSuccess(`Store "${trimmedName}" updated.`);
       } else {
         const colRef = collection(db, 'stores');
         const newDocRef = doc(colRef);
-        await withTimeout(setDoc(newDocRef, { 
-          ...payload, 
-          userId: userProfile?.ownerId || user?.uid,
-          createdAt: new Date().toISOString() 
-        }), 8000, "Creating store timed out. Please try again.");
+        const createdAt = new Date().toISOString();
+        const ownerUid = userProfile?.ownerId || user.uid;
+        const newStoreDoc = {
+          ...payload,
+          userId: ownerUid,
+          createdAt
+        };
+        await withTimeout(setDoc(newDocRef, newStoreDoc), 8000, "Creating store timed out. Please try again.");
+        setStores(prev => [
+          ...prev.filter(s => s.id !== newDocRef.id),
+          { ...newStoreDoc, id: newDocRef.id }
+        ]);
+        setGlobalSuccess(`Store "${trimmedName}" created.`);
       }
       setStoreForm({ name: '', location: '' });
       setIsStoreModalOpen(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : "Failed to save store";
-      setGlobalError(msg);
+      const rawMsg = err instanceof Error ? err.message : "Failed to save store";
+      const friendlyMsg = rawMsg.toLowerCase().includes('permission')
+        ? "Permission denied saving store. Please sign out and sign back in as Executive."
+        : rawMsg;
+      setGlobalError(friendlyMsg);
       handleFirestoreError(err, editingStore ? OperationType.UPDATE : OperationType.CREATE, 'stores');
     } finally {
       setIsSubmitting(false);
@@ -2321,17 +2649,19 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           triggeredAlerts.filter(t => t.storeId === storeId).forEach(t => batch.delete(doc(db, 'triggeredAlerts', t.id)));
 
           await batch.commit();
+          setStores(prev => prev.filter(s => s.id !== storeId));
           
           // Clean up assignedStoreIds in staff profiles
-          const staffToUpdate = staff.filter(s => (s as any).assignedStoreIds?.includes(storeId));
+          const staffToUpdate = staff.filter(s => s.assignedStoreIds?.includes(storeId));
           for (const s of staffToUpdate) {
             const userDocRef = doc(db, 'users', s.id);
             await updateDoc(userDocRef, {
-              assignedStoreIds: (s as any).assignedStoreIds.filter((id: string) => id !== storeId)
+              assignedStoreIds: (s.assignedStoreIds || []).filter((id: string) => id !== storeId)
             });
           }
 
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
+          setGlobalSuccess("Store deleted.");
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Failed to delete store";
           setGlobalError(msg);
@@ -2355,7 +2685,9 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         setGlobalError(null);
         try {
           await deleteDoc(doc(db, 'users', staffId));
+          setStaff(prev => prev.filter(s => s.id !== staffId));
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
+          setGlobalSuccess("Staff member removed.");
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Failed to remove staff";
           setGlobalError(msg);
@@ -2386,7 +2718,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           restocks.filter(r => r.productId === productId).forEach(r => batch.delete(doc(db, 'restocks', r.id)));
 
           await batch.commit();
+          setProducts(prev => prev.filter(p => p.id !== productId));
+          setSales(prev => prev.filter(s => s.productId !== productId));
+          setRestocks(prev => prev.filter(r => r.productId !== productId));
+          if (selectedProductId === productId) {
+            setSelectedProductId('');
+          }
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
+          setGlobalSuccess("Product deleted.");
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Failed to delete product";
           setGlobalError(msg);
@@ -2473,15 +2812,28 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
   const exportToPDF = () => {
     const doc = new jsPDF();
     const dateStr = format(parseISO(reportDate), 'MMMM dd, yyyy');
+    const storeLabel = selectedStoreId === 'ALL'
+      ? 'All Stores'
+      : (stores.find(s => s.id === selectedStoreId)?.name || 'Selected Store');
     
     // Header
     doc.setFontSize(22);
     doc.setTextColor(10, 132, 255); // Rowina Blue
     doc.text('ROWINA SALES TRACKER', 105, 20, { align: 'center' });
     
-    doc.setFontSize(14);
+    doc.setFontSize(12);
     doc.setTextColor(100);
-    doc.text(`DAILY OPERATIONAL REPORT: ${dateStr}`, 105, 30, { align: 'center' });
+    doc.text(`DAILY OPERATIONAL REPORT: ${dateStr} (${storeLabel})`, 105, 30, { align: 'center' });
+
+    const getSectionStartY = (minY = 40) => {
+      const lastY = (doc as any).lastAutoTable?.finalY;
+      let nextY = typeof lastY === 'number' ? lastY + 12 : minY;
+      if (nextY > 255) {
+        doc.addPage();
+        nextY = 20;
+      }
+      return nextY;
+    };
     
     // Stats Summary
     const daySales = sales.filter(s => s.date === reportDate);
@@ -2499,14 +2851,30 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
     
     const netProfit = round(revenue - totalExpenses - cogs);
 
+    const clientsWithDebt = clients
+      .filter(c => (Number(c.totalDebt) || 0) > 0)
+      .sort((a, b) => (Number(b.totalDebt) || 0) - (Number(a.totalDebt) || 0));
+    const totalOutstandingDebt = round(
+      clients.reduce((acc, c) => acc + Math.max(0, Number(c.totalDebt) || 0), 0)
+    );
+
+    const lowStockProducts = products
+      .filter(p => {
+        const threshold = p.lowStockThreshold ?? 5;
+        return (Number(p.stockQuantity) || 0) <= threshold;
+      })
+      .sort((a, b) => (Number(a.stockQuantity) || 0) - (Number(b.stockQuantity) || 0));
+
     const statsBody = [
       ['Total Revenue', f(revenue)],
       ['Operational Expenses', f(totalExpenses)],
       ['Restock Investment', f(restockCost)],
+      ['Total Outstanding Client Debt', f(totalOutstandingDebt)],
+      ['Low-Stock Items Count', `${lowStockProducts.length} item${lowStockProducts.length === 1 ? '' : 's'}`],
     ];
 
     if (userRole === 'executive') {
-      statsBody.push(['Net Daily Profit', f(netProfit)]);
+      statsBody.splice(3, 0, ['Net Daily Profit', f(netProfit)]);
     }
 
     autoTable(doc, {
@@ -2519,12 +2887,13 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
 
     // Sales Table
     if (daySales.length > 0) {
+      const y = getSectionStartY();
       doc.setFontSize(12);
       doc.setTextColor(0);
-      doc.text('SALES LOG', 14, (doc as any).lastAutoTable.finalY + 10);
+      doc.text('SALES LOG', 14, y);
       
       autoTable(doc, {
-        startY: (doc as any).lastAutoTable.finalY + 15,
+        startY: y + 5,
         head: [['Product', 'Qty', 'Price', 'Discount', 'Total']],
         body: daySales.map(s => {
           const product = products.find(p => p.id === s.productId);
@@ -2541,18 +2910,90 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
 
     // Expenses Table
     if (dayExpenses.length > 0) {
+      const y = getSectionStartY();
       doc.setFontSize(12);
       doc.setTextColor(0);
-      doc.text('EXPENSE LOG', 14, (doc as any).lastAutoTable.finalY + 10);
+      doc.text('EXPENSE LOG', 14, y);
       
       autoTable(doc, {
-        startY: (doc as any).lastAutoTable.finalY + 15,
+        startY: y + 5,
         head: [['Description', 'Category', 'Amount']],
         body: dayExpenses.map(e => [
           e.description,
           e.category,
           f(e.amount)
         ]),
+      });
+    }
+
+    // Client Debt Summary Section
+    {
+      const y = getSectionStartY();
+      doc.setFontSize(12);
+      doc.setTextColor(0);
+      doc.text('CLIENT DEBT SUMMARY', 14, y);
+
+      const debtBody: (string | number)[][] = clientsWithDebt.length > 0
+        ? [
+            ...clientsWithDebt.map(c => [
+              c.name || 'Unnamed Client',
+              c.phone || 'N/A',
+              f(round(Number(c.totalDebt) || 0))
+            ]),
+            [
+              'TOTAL OUTSTANDING DEBT',
+              `${clientsWithDebt.length} debtor${clientsWithDebt.length === 1 ? '' : 's'} (${clients.length} total clients)`,
+              f(totalOutstandingDebt)
+            ]
+          ]
+        : [
+            ['No outstanding client debts', `${clients.length} total clients`, f(0)]
+          ];
+
+      autoTable(doc, {
+        startY: y + 5,
+        head: [['Client', 'Phone / Summary', 'Outstanding Debt']],
+        body: debtBody,
+        theme: 'striped',
+        headStyles: { fillColor: [245, 158, 11] },
+        didParseCell: (data) => {
+          if (clientsWithDebt.length > 0 && data.section === 'body' && data.row.index === debtBody.length - 1) {
+            data.cell.styles.fontStyle = 'bold';
+          }
+        }
+      });
+    }
+
+    // Low-Stock Products Section
+    {
+      const y = getSectionStartY();
+      doc.setFontSize(12);
+      doc.setTextColor(0);
+      doc.text('LOW-STOCK PRODUCTS', 14, y);
+
+      const lowStockBody: (string | number)[][] = lowStockProducts.length > 0
+        ? lowStockProducts.map(p => {
+            const qty = Number(p.stockQuantity) || 0;
+            const threshold = p.lowStockThreshold ?? 5;
+            const unit = p.unit || 'pcs';
+            return [
+              p.name,
+              p.category || 'General',
+              `${qty} ${unit}`,
+              `${threshold} ${unit}`,
+              qty <= 0 ? 'OUT OF STOCK' : 'LOW STOCK'
+            ];
+          })
+        : [
+            ['All inventory levels healthy', '-', `${products.length} items tracked`, '-', 'OK']
+          ];
+
+      autoTable(doc, {
+        startY: y + 5,
+        head: [['Product', 'Category', 'Current Stock', 'Threshold', 'Status']],
+        body: lowStockBody,
+        theme: 'striped',
+        headStyles: { fillColor: [239, 68, 68] }
       });
     }
 
@@ -2563,24 +3004,24 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
     if (isLoggingIn) return;
     setIsLoggingIn(true);
     setLoginError(null);
+    setShowCredentialHelpActions(false);
     try {
       const provider = new GoogleAuthProvider();
-      // In PWA/Standalone mode, popups are often blocked. 
-      // We could use redirect, but it requires more config.
-      // For now, we'll try popup and provide a better error if it fails.
+      provider.setCustomParameters({ prompt: 'select_account' });
       await signInWithPopup(auth, provider);
     } catch (error: any) {
       console.error("Login error details:", error);
       if (error.code === 'auth/popup-blocked') {
-        setLoginError("POPUP BLOCKED. PLEASE ALLOW POPUPS OR USE EMAIL.");
+        setLoginError("POPUP BLOCKED. ALLOW POPUPS FOR THIS SITE OR USE EMAIL & PASSWORD.");
       } else if (error.code === 'auth/unauthorized-domain') {
-        setLoginError("UNAUTHORIZED DOMAIN. PLEASE ADD TO FIREBASE CONSOLE.");
+        const currentHost = typeof window !== 'undefined' ? window.location.hostname : 'this domain';
+        setLoginError(`DOMAIN "${currentHost.toUpperCase()}" IS NOT AUTHORIZED FOR GOOGLE SIGN-IN. ADD IT IN FIREBASE CONSOLE → AUTHENTICATION → AUTHORIZED DOMAINS, OR USE EMAIL & PASSWORD.`);
       } else if (isStandalone) {
-        setLoginError("GOOGLE SIGN-IN IS RESTRICTED IN PWA MODE. PLEASE USE EMAIL.");
+        setLoginError("GOOGLE SIGN-IN IS RESTRICTED IN INSTALLED PWA MODE. PLEASE USE EMAIL & PASSWORD.");
       } else if (error.code === 'auth/cancelled-popup-request' || error.code === 'auth/popup-closed-by-user') {
         // User closed the popup, no need for error message
       } else {
-        setLoginError("GOOGLE SIGN-IN FAILED. TRY EMAIL.");
+        setLoginError(error.message?.toUpperCase().replace('FIREBASE: ', '') || "GOOGLE SIGN-IN FAILED. TRY EMAIL.");
       }
     } finally {
       setIsLoggingIn(false);
@@ -2614,6 +3055,8 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
 
     setIsLoggingIn(true);
     setLoginError(null);
+    setResetSent(false);
+    setShowCredentialHelpActions(false);
 
     let targetEmail = emailInput;
 
@@ -2694,6 +3137,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             } catch (createErr: any) {
               if (createErr.code === 'auth/email-already-in-use') {
                 setLoginError("ACCOUNT EXISTS BUT TEMPORARY PASSWORD DID NOT MATCH AUTH SYSTEM.");
+                setShowCredentialHelpActions(true);
                 console.error("Auth exists but password mismatch with bypass data");
                 return;
               }
@@ -2703,13 +3147,19 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             // No bypass match and signIn failed
             console.error("Firebase Auth sign-in failed:", error.code, error.message);
             if (error.code === 'auth/user-not-found') {
-              setLoginError(`ACCOUNT NOT FOUND FOR ${emailLower.toUpperCase()}. CLICK 'CREATE ACCOUNT' TAB TO SIGN UP.`);
+              setLoginError(`ACCOUNT NOT FOUND FOR ${emailLower.toUpperCase()}. CREATE AN ACCOUNT BELOW OR SET A PASSWORD.`);
+              setShowCredentialHelpActions(true);
             } else if (error.code === 'auth/wrong-password') {
-              setLoginError("INCORRECT PASSWORD. PLEASE TRY AGAIN OR CLICK 'LOST CREDENTIALS?'.");
-            } else if (error.code === 'auth/invalid-credential') {
-              setLoginError(`INVALID CREDENTIALS FOR ${emailLower.toUpperCase()}. IF SIGNED UP WITH GOOGLE, USE GOOGLE ACCESS.`);
+              setLoginError("INCORRECT PASSWORD. RETRY OR SEND A PASSWORD RESET LINK.");
+              setShowCredentialHelpActions(true);
+            } else if (error.code === 'auth/invalid-credential' || error.code === 'auth/invalid-login-credentials') {
+              setLoginError(`SIGN-IN DENIED FOR ${emailLower.toUpperCase()}: WRONG PASSWORD, NO ACCOUNT YET, OR THIS EMAIL WAS CREATED WITH GOOGLE SIGN-IN (NO PASSWORD SET YET).`);
+              setShowCredentialHelpActions(true);
             } else if (error.code === 'auth/invalid-email') {
               setLoginError("INVALID EMAIL ADDRESS FORMAT.");
+            } else if (error.code === 'auth/too-many-requests') {
+              setLoginError("TOO MANY FAILED ATTEMPTS. WAIT A MOMENT OR RESET YOUR PASSWORD.");
+              setShowCredentialHelpActions(true);
             } else {
               setLoginError(error.message?.toUpperCase().replace('FIREBASE: ', '') || "LOGIN FAILED. PLEASE CHECK DETAILS.");
             }
@@ -2733,19 +3183,13 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           try {
             await updateProfile(userCredential.user, { displayName: emailForm.username.trim() });
             const userRef = doc(db, 'users', userCredential.user.uid);
-            await updateDoc(userRef, { displayName: emailForm.username.trim() });
+            const existingProfile = await getDoc(userRef);
+            if (existingProfile.exists()) {
+              await updateDoc(userRef, { displayName: emailForm.username.trim() });
+            }
           } catch (e) {
             console.warn("Could not update display name on login:", e);
           }
-        }
-        
-        // 2FA Check Logic
-        const userDoc = await getDoc(doc(db, 'users', userCredential.user.uid));
-        if (userDoc.exists() && userDoc.data()?.otpEnabled) {
-          setPendingUser(userCredential.user);
-          setRequiresOtp(true);
-          setIsLoggingIn(false);
-          return; // Don't close auth screen yet, wait for OTP
         }
       } else {
         const userCredential = await createUserWithEmailAndPassword(auth, targetEmail, password);
@@ -2769,82 +3213,81 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         setLoginError("NETWORK ERROR: PLEASE CHECK YOUR CONNECTION OR DISABLE AD-BLOCKERS");
       } else if (error.code === 'auth/user-not-found' || error.code === 'auth/wrong-password' || error.code === 'auth/invalid-credential') {
         setLoginError("INVALID ACCOUNT DETAILS");
+        setShowCredentialHelpActions(true);
       } else if (error.code === 'auth/email-already-in-use') {
-        setLoginError("EMAIL ALREADY IN USE");
+        setLoginError("THIS EMAIL IS ALREADY REGISTERED (POSSIBLY VIA GOOGLE SIGN-IN). USE GOOGLE ACCESS OR SEND A PASSWORD SETUP EMAIL BELOW.");
+        setShowCredentialHelpActions(true);
+      } else if (error.code === 'auth/weak-password') {
+        setLoginError("PASSWORD MUST BE AT LEAST 6 CHARACTERS.");
       } else if (error.code === 'auth/too-many-requests') {
         setLoginError("TOO MANY ATTEMPTS. TRY AGAIN LATER.");
       } else {
         setLoginError(error.message?.toUpperCase().replace('FIREBASE: ', '') || "AUTHENTICATION FAILED");
       }
     } finally {
-      if (!requiresOtp) setIsLoggingIn(false);
-    }
-  };
-
-  const handleVerifyOtp = async () => {
-    if (!otpToken || otpToken.length !== 6 || !pendingUser) return;
-    setIsLoggingIn(true);
-    setLoginError(null);
-    try {
-      const userDoc = await getDoc(doc(db, 'users', pendingUser.uid));
-      const encryptedSecret = userDoc.data()?.otpSecret;
-
-      const response = await fetch('/api/otp/verify', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: otpToken, encryptedSecret })
-      });
-
-      const contentType = response.headers.get('content-type') || '';
-      if (!contentType.includes('application/json')) {
-        throw new Error("2FA verification endpoint unavailable.");
-      }
-
-      const data = await response.json();
-      if (data.success) {
-        setShowAuthScreen(false);
-        setRequiresOtp(false);
-        setPendingUser(null);
-        setOtpToken('');
-      } else {
-        setLoginError(data.error || "INVALID OTP CODE");
-      }
-    } catch (err) {
-      console.error("OTP Verification Error:", err);
-      if (!navigator.onLine) {
-        setLoginError("NETWORK DISCONNECTED. CHECK CONNECTION.");
-      } else {
-        setLoginError("VERIFICATION FAILED. CHECK CODE OR CONNECTION.");
-      }
-    } finally {
       setIsLoggingIn(false);
     }
   };
 
-  const handleForgotPassword = async () => {
-    if (!emailForm.email) {
-      setLoginError("ENTER YOUR EMAIL FIRST");
+  const handleForgotPassword = async (overrideEmail?: string) => {
+    const rawTarget = (overrideEmail ?? emailForm.email).trim().toLowerCase();
+    if (!rawTarget || !rawTarget.includes('@')) {
+      setLoginError("ENTER A VALID EMAIL ADDRESS FIRST");
       return;
     }
     setIsLoggingIn(true);
+    setLoginError(null);
+    setResetSent(false);
     try {
-      await sendPasswordResetEmail(auth, emailForm.email);
+      await sendPasswordResetEmail(auth, rawTarget);
       setResetSent(true);
+      setShowCredentialHelpActions(false);
     } catch (err: any) {
       console.error("Auth error:", err);
       if (err.code === 'auth/network-request-failed' || !navigator.onLine) {
         setLoginError("NETWORK ERROR. CHECK CONNECTION.");
-      } else if (err.code === 'auth/invalid-login-credentials' || err.code === 'auth/invalid-credential' || err.code === 'auth/user-not-found' || err.code === 'auth/wrong-password') {
-        setLoginError("INVALID EMAIL OR PASSWORD.");
-      } else if (err.code === 'auth/email-already-in-use') {
-        setLoginError("EMAIL ALREADY REGISTERED.");
-      } else if (err.code === 'auth/weak-password') {
-        setLoginError("PASSWORD TOO WEAK.");
+      } else if (err.code === 'auth/invalid-email') {
+        setLoginError("INVALID EMAIL ADDRESS FORMAT.");
+      } else if (err.code === 'auth/too-many-requests') {
+        setLoginError("TOO MANY REQUESTS. WAIT A FEW MINUTES BEFORE TRYING AGAIN.");
       } else {
         setLoginError(err.message.toUpperCase().replace('FIREBASE: ', ''));
       }
     } finally {
       setIsLoggingIn(false);
+    }
+  };
+
+  const handleLinkEmailPassword = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!user?.email) return;
+    if (linkPasswordValue.length < 6) {
+      setLinkPasswordStatus({ type: 'error', text: 'Password must be at least 6 characters.' });
+      return;
+    }
+    setIsLinkingPassword(true);
+    setLinkPasswordStatus(null);
+    try {
+      const credential = EmailAuthProvider.credential(user.email, linkPasswordValue);
+      await linkWithCredential(user, credential);
+      setLinkPasswordValue('');
+      setLinkPasswordStatus({
+        type: 'success',
+        text: `Password login enabled for ${user.email}. You can now sign in with either Email+Password or Google.`
+      });
+    } catch (err: any) {
+      console.error("Link email/password error:", err);
+      if (err.code === 'auth/provider-already-linked' || err.code === 'auth/credential-already-in-use') {
+        setLinkPasswordStatus({ type: 'success', text: 'Email & password sign-in is already linked to this account.' });
+      } else if (err.code === 'auth/requires-recent-login') {
+        setLinkPasswordStatus({ type: 'error', text: 'Please log out and sign back in with Google once, then set your password here.' });
+      } else if (err.code === 'auth/weak-password') {
+        setLinkPasswordStatus({ type: 'error', text: 'Password is too weak. Use at least 6 characters.' });
+      } else {
+        setLinkPasswordStatus({ type: 'error', text: err.message || 'Failed to enable password login.' });
+      }
+    } finally {
+      setIsLinkingPassword(false);
     }
   };
 
@@ -2960,8 +3403,17 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
   if (isAuthReady && !user) {
     return (
       <div className="min-h-screen bg-rowina-black flex items-center justify-center p-6 sm:p-12 overflow-y-auto">
-        <div className="max-w-md w-full py-12 space-y-12 text-center">
+        <div className="max-w-md w-full py-12 pb-20 space-y-12 text-center">
           <div className="space-y-4 relative">
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="absolute -top-12 left-0 sm:-left-8 bg-zinc-900 border border-zinc-800 p-3 rounded-2xl text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue transition-all active:scale-95 shadow-xl"
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            >
+              {theme === 'dark' ? <Sun size={20} /> : <Moon size={20} />}
+            </button>
             {(showInstallButton || (isIOS && !isStandalone)) && (
               <motion.button
                 initial={{ opacity: 0, scale: 0.8 }}
@@ -2979,49 +3431,12 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           
           <div className="bg-rowina-gray p-8 sm:p-10 rounded-[48px] border border-zinc-800 shadow-2xl">
             <div className="space-y-10">
-              {requiresOtp ? (
-                <div className="space-y-8">
-                  <div className="space-y-2 text-center">
-                    <h2 className="text-2xl font-bold text-white uppercase tracking-tight">Login Code</h2>
-                    <p className="text-zinc-500 text-sm">Enter the code from your Authenticator app.</p>
-                  </div>
-                  <div className="space-y-6">
-                    <input 
-                      type="number"
-                      placeholder="000000"
-                      value={otpToken}
-                      onChange={e => setOtpToken(e.target.value)}
-                      onKeyDown={e => e.key === 'Enter' && handleVerifyOtp()}
-                      className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-5 text-center text-3xl tracking-[0.3em] focus:border-rowina-blue outline-none transition-all placeholder:text-zinc-800"
-                      autoFocus
-                    />
-                    {loginError && (
-                      <div className="bg-rose-500/10 border border-rose-500/20 p-4 rounded-xl text-center">
-                        <p className="text-rose-500 text-[10px] rowina-mono font-bold uppercase tracking-widest">{loginError}</p>
-                      </div>
-                    )}
-                    <button 
-                      onClick={handleVerifyOtp}
-                      disabled={isLoggingIn}
-                      className="w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest uppercase transition-all rowina-pill-active shadow-lg shadow-rowina-blue/20"
-                    >
-                      {isLoggingIn ? 'Verifying...' : 'Access Now'}
-                    </button>
-                    <button 
-                      onClick={() => { setRequiresOtp(false); setPendingUser(null); setLoginError(null); }}
-                      className="w-full text-[10px] rowina-mono text-zinc-600 uppercase tracking-widest hover:text-white transition-all text-center"
-                    >
-                      Cancel Verification
-                    </button>
-                  </div>
-                </div>
-              ) : (
                 <>
                   {!isForgotPassword && (
                     <div className="flex bg-rowina-black p-1 rounded-2xl border border-zinc-800/80 mb-6">
                       <button
                         type="button"
-                        onClick={() => { setAuthMode('login'); setLoginError(null); }}
+                        onClick={() => { setAuthMode('login'); setLoginError(null); setResetSent(false); setShowCredentialHelpActions(false); }}
                         className={cn(
                           "flex-1 py-3 rounded-xl text-xs font-bold rowina-mono uppercase tracking-wider transition-all",
                           authMode === 'login' ? "bg-rowina-blue text-black shadow-md" : "text-zinc-500 hover:text-zinc-300"
@@ -3031,7 +3446,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       </button>
                       <button
                         type="button"
-                        onClick={() => { setAuthMode('signup'); setLoginError(null); }}
+                        onClick={() => { setAuthMode('signup'); setLoginError(null); setResetSent(false); setShowCredentialHelpActions(false); }}
                         className={cn(
                           "flex-1 py-3 rounded-xl text-xs font-bold rowina-mono uppercase tracking-wider transition-all",
                           authMode === 'signup' ? "bg-rowina-blue text-black shadow-md" : "text-zinc-500 hover:text-zinc-300"
@@ -3119,14 +3534,41 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     </div>
 
                     {loginError && (
-                      <div className="bg-rose-500/10 border border-rose-500/20 p-4 rounded-xl text-center">
+                      <div className="bg-rose-500/10 border border-rose-500/20 p-4 rounded-xl text-center space-y-3">
                         <p className="text-rose-500 text-[10px] rowina-mono font-bold uppercase tracking-widest leading-relaxed">{loginError}</p>
+                        {showCredentialHelpActions && (
+                          <div className="flex flex-wrap gap-2 justify-center pt-1">
+                            {emailForm.email.includes('@') && (
+                              <button
+                                type="button"
+                                disabled={isLoggingIn}
+                                onClick={() => handleForgotPassword(emailForm.email)}
+                                className="px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-700 text-[9px] rowina-mono font-bold text-rowina-blue hover:border-rowina-blue transition-all uppercase tracking-wider"
+                              >
+                                Set / Reset Password via Email
+                              </button>
+                            )}
+                            {authMode === 'login' && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAuthMode('signup');
+                                  setLoginError(null);
+                                  setShowCredentialHelpActions(false);
+                                }}
+                                className="px-3 py-2 rounded-lg bg-zinc-900 border border-zinc-700 text-[9px] rowina-mono font-bold text-emerald-400 hover:border-emerald-400 transition-all uppercase tracking-wider"
+                              >
+                                Create New Account
+                              </button>
+                            )}
+                          </div>
+                        )}
                       </div>
                     )}
 
                     {resetSent && (
                       <div className="bg-emerald-500/10 border border-emerald-500/20 p-4 rounded-xl text-center">
-                        <p className="text-emerald-500 text-[10px] rowina-mono font-bold uppercase tracking-widest">Link Sent! Check Inbox.</p>
+                        <p className="text-emerald-500 text-[10px] rowina-mono font-bold uppercase tracking-widest">Password setup / recovery link sent! Check your Inbox &amp; Spam folder.</p>
                       </div>
                     )}
 
@@ -3143,17 +3585,16 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                   
                   {isForgotPassword && (
                     <button 
-                      onClick={() => { setIsForgotPassword(false); setResetSent(false); }}
+                      onClick={() => { setIsForgotPassword(false); setResetSent(false); setLoginError(null); }}
                       className="w-full text-[10px] rowina-mono text-zinc-600 hover:text-white uppercase tracking-widest text-center"
                     >
                       ← Back to Login
                     </button>
                   )}
                 </>
-              )}
             </div>
 
-            {!requiresOtp && !isForgotPassword && (
+            {!isForgotPassword && (
               <div className="pt-10 border-t border-zinc-800/50 mt-10 space-y-6">
                 <div className="flex items-center gap-4 text-zinc-800">
                   <div className="flex-1 h-[1px] bg-zinc-800" />
@@ -3162,16 +3603,18 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 </div>
                 
                 <button 
-                  onClick={() => signInWithPopup(auth, new GoogleAuthProvider())}
-                  className="w-full bg-zinc-900 border border-zinc-800 py-5 rounded-2xl flex items-center justify-center gap-3 hover:bg-zinc-800 transition-all text-[11px] font-bold rowina-mono uppercase tracking-[0.2em] text-zinc-300 shadow-inner"
+                  type="button"
+                  onClick={handleLogin}
+                  disabled={isLoggingIn}
+                  className="w-full bg-zinc-900 border border-zinc-800 py-5 rounded-2xl flex items-center justify-center gap-3 hover:bg-zinc-800 transition-all text-[11px] font-bold rowina-mono uppercase tracking-[0.2em] text-zinc-300 shadow-inner disabled:opacity-50"
                 >
                   <img src="https://www.gstatic.com/firebasejs/ui/2.0.0/images/auth/google.svg" alt="G" className="w-5 h-5 grayscale opacity-50" />
-                  Google Access
+                  {isLoggingIn ? 'Connecting Google...' : 'Google Access'}
                 </button>
 
                 <div className="pt-4 flex flex-col gap-6">
                   <button 
-                    onClick={() => { setAuthMode(authMode === 'login' ? 'signup' : 'login'); setLoginError(null); }}
+                    onClick={() => { setAuthMode(authMode === 'login' ? 'signup' : 'login'); setLoginError(null); setShowCredentialHelpActions(false); }}
                     className="text-[10px] rowina-mono text-zinc-500 hover:text-white transition-all uppercase tracking-widest text-center"
                   >
                     {authMode === 'login' ? "Need an account? Create Account →" : "← Already registered? Login"}
@@ -3262,14 +3705,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             initial={{ opacity: 0, y: -50 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -50 }}
-            className="fixed top-6 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md px-6"
+            className="fixed top-6 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md px-6 pointer-events-none"
           >
-            <div className="bg-rose-500 text-white p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-rose-400">
+            <div className="bg-rose-500 text-white p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-rose-400 pointer-events-auto">
               <div className="flex items-center gap-3">
                 <AlertTriangle size={18} />
                 <p className="text-[10px] rowina-mono font-bold uppercase tracking-widest">{globalError}</p>
               </div>
-              <button onClick={() => setGlobalError(null)} className="p-1 hover:bg-white/20 rounded-lg transition-all">
+              <button type="button" onClick={() => setGlobalError(null)} className="p-1 hover:bg-white/20 rounded-lg transition-all">
                 <X size={14} />
               </button>
             </div>
@@ -3280,14 +3723,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             initial={{ opacity: 0, y: -50 }}
             animate={{ opacity: 1, y: 0 }}
             exit={{ opacity: 0, y: -50 }}
-            className="fixed top-6 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md px-6"
+            className="fixed top-6 left-1/2 -translate-x-1/2 z-[100] w-full max-w-md px-6 pointer-events-none"
           >
-            <div className="bg-emerald-500 text-black p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-emerald-400">
+            <div className="bg-emerald-500 text-black p-4 rounded-2xl shadow-2xl flex items-center justify-between gap-4 border border-emerald-400 pointer-events-auto">
               <div className="flex items-center gap-3">
                 <CheckCircle2 size={18} />
                 <p className="text-[10px] rowina-mono font-bold uppercase tracking-widest">{globalSuccess}</p>
               </div>
-              <button onClick={() => setGlobalSuccess(null)} className="p-1 hover:bg-black/10 rounded-lg transition-all">
+              <button type="button" onClick={() => setGlobalSuccess(null)} className="p-1 hover:bg-black/10 rounded-lg transition-all">
                 <X size={14} />
               </button>
             </div>
@@ -3309,9 +3752,9 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
 
       {/* Header */}
       <header className="mb-12">
-        <div className="flex justify-between items-start mb-4">
+        <div className="flex justify-between items-start gap-4 mb-4">
           <h1 className="text-4xl sm:text-6xl rowina-title font-bold">Rowina<br />Sales</h1>
-          <div className="flex gap-4 items-start">
+          <div className="flex flex-wrap gap-2 sm:gap-3 items-start justify-end">
             <div className="flex flex-col gap-2">
               {stores.length > 0 && (
                 <div className="relative">
@@ -3347,6 +3790,15 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 ))}
               </select>
             </div>
+            <button
+              type="button"
+              onClick={toggleTheme}
+              className="w-12 h-12 rounded-full border border-zinc-800 flex items-center justify-center text-zinc-500 hover:text-rowina-blue hover:border-rowina-blue transition-all"
+              title={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+              aria-label={theme === 'dark' ? 'Switch to Light Mode' : 'Switch to Dark Mode'}
+            >
+              {theme === 'dark' ? <Sun size={22} /> : <Moon size={22} />}
+            </button>
             <div className="relative">
               <button 
                 onClick={() => requireAuth(() => setActiveTab('alerts'))}
@@ -3500,6 +3952,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       <nav className="bg-rowina-gray rounded-2xl p-1.5 flex mb-12 border border-zinc-800/50 gap-2 overflow-x-auto no-scrollbar items-center">
         {[
           { id: 'portfolio', label: 'PORTFOLIO' },
+          { id: 'history', label: 'HISTORY' },
           { id: 'store', label: 'STORE' },
           { id: 'clients', label: 'CLIENTS' },
           { id: 'calendar', label: 'CALENDAR' },
@@ -3515,6 +3968,9 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
           <button
             key={tab.id}
             onClick={() => {
+              if (tab.id === 'portfolio') {
+                setIsPortfolioBreakdownOpen(false);
+              }
               if (['alerts', 'staff', 'stores', 'security'].includes(tab.id)) {
                 requireAuth(() => setActiveTab(tab.id as Tab));
               } else {
@@ -3534,7 +3990,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       </nav>
 
       {/* Content */}
-      <AnimatePresence mode="wait">
+      <AnimatePresence>
         {activeTab === 'portfolio' && (
           <motion.div
             key="portfolio"
@@ -3543,6 +3999,8 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             exit={{ opacity: 0, y: -10 }}
             className="space-y-6"
           >
+            {!isPortfolioBreakdownOpen ? (
+              <>
             <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-6">
               <div>
                 <h2 className="text-2xl font-bold rowina-title">
@@ -3627,6 +4085,224 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
               )}
             </div>
 
+            {/* Daily Sales Goal */}
+            {(() => {
+              const todayRevenue = getDayStats(new Date()).revenue;
+              const goalValue = Number(dailySalesGoal);
+              const hasGoal = dailySalesGoal.trim() !== '' && Number.isFinite(goalValue) && goalValue > 0;
+              const rawPercent = hasGoal ? (todayRevenue / goalValue) * 100 : 0;
+              const clampedPercent = Math.min(Math.max(rawPercent, 0), 100);
+              const remaining = hasGoal ? Math.max(0, round(goalValue - todayRevenue)) : 0;
+              const exceeded = hasGoal && todayRevenue > goalValue ? round(todayRevenue - goalValue) : 0;
+              const isGoalMet = hasGoal && todayRevenue >= goalValue;
+              const radius = 46;
+              const circumference = 2 * Math.PI * radius;
+              const strokeDashoffset = circumference * (1 - clampedPercent / 100);
+
+              return (
+                <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex flex-col sm:flex-row items-center justify-between gap-6">
+                  <div className="flex-1 w-full space-y-4">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <div className={cn(
+                          "p-2 rounded-xl border",
+                          isGoalMet
+                            ? "bg-emerald-500/10 border-emerald-500/30 text-emerald-500"
+                            : "bg-rowina-blue/10 border-rowina-blue/30 text-rowina-blue"
+                        )}>
+                          <Target size={16} />
+                        </div>
+                        <div>
+                          <h3 className="rowina-mono text-xs font-bold text-rowina-blue tracking-widest uppercase">
+                            Daily Sales Goal
+                          </h3>
+                          <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-wider">
+                            {format(new Date(), 'MMMM dd, yyyy')}
+                          </p>
+                        </div>
+                      </div>
+                      <span className={cn(
+                        "rowina-mono text-[10px] font-bold uppercase tracking-widest px-3 py-1 rounded-full border",
+                        !hasGoal
+                          ? "border-zinc-800 text-zinc-500"
+                          : isGoalMet
+                            ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                            : "border-rowina-blue/30 bg-rowina-blue/10 text-rowina-blue"
+                      )}>
+                        {!hasGoal ? 'NO GOAL SET' : isGoalMet ? 'GOAL MET' : 'IN PROGRESS'}
+                      </span>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <div className="relative flex-1">
+                        <label htmlFor="daily-sales-goal-input" className="sr-only">
+                          Daily Sales Goal
+                        </label>
+                        <span className="absolute left-4 top-1/2 -translate-y-1/2 rowina-mono text-[11px] font-bold text-zinc-500 uppercase pointer-events-none">
+                          {currencyCode}
+                        </span>
+                        <input
+                          id="daily-sales-goal-input"
+                          type="number"
+                          min="0"
+                          step="any"
+                          inputMode="decimal"
+                          value={dailySalesGoal}
+                          onChange={(e) => {
+                            const val = e.target.value;
+                            if (val === '' || Number(val) >= 0) {
+                              setDailySalesGoal(val);
+                            }
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              saveDailyGoalToCalendar(format(new Date(), 'yyyy-MM-dd'), dailySalesGoal);
+                            }
+                          }}
+                          placeholder="SET DAILY GOAL..."
+                          aria-label="Daily Sales Goal"
+                          className="w-full bg-rowina-black border border-zinc-800 rounded-2xl pl-14 pr-10 py-3 text-sm font-bold text-white placeholder:text-zinc-600 placeholder:rowina-mono placeholder:text-[10px] placeholder:tracking-widest focus:border-rowina-blue outline-none transition-all"
+                        />
+                        {dailySalesGoal !== '' && (
+                          <button
+                            type="button"
+                            onClick={() => setDailySalesGoal('')}
+                            aria-label="Clear daily sales goal"
+                            className="absolute right-3 top-1/2 -translate-y-1/2 p-1 text-zinc-500 hover:text-white transition-colors"
+                          >
+                            <X size={14} />
+                          </button>
+                        )}
+                      </div>
+                      <button
+                        type="button"
+                        disabled={isSavingGoal}
+                        onClick={() => saveDailyGoalToCalendar(format(new Date(), 'yyyy-MM-dd'), dailySalesGoal)}
+                        className="px-4 py-3 rounded-2xl rowina-mono text-[10px] font-bold uppercase tracking-widest flex items-center justify-center gap-2 border border-rowina-blue/40 bg-rowina-blue/10 text-rowina-blue hover:bg-rowina-blue hover:text-black transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                      >
+                        <Save size={14} />
+                        {isSavingGoal ? 'SAVING...' : 'SAVE TO CALENDAR'}
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
+                      <div>
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Today&apos;s Sales</p>
+                        <p className="text-sm sm:text-base font-bold text-white mt-0.5">{f(todayRevenue)}</p>
+                      </div>
+                      <div>
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Target</p>
+                        <p className="text-sm sm:text-base font-bold text-white mt-0.5">{hasGoal ? f(goalValue) : '—'}</p>
+                      </div>
+                      <div className="col-span-2 sm:col-span-1">
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">
+                          {isGoalMet ? 'Exceeded By' : 'Remaining'}
+                        </p>
+                        <p className={cn(
+                          "text-sm sm:text-base font-bold mt-0.5",
+                          !hasGoal ? "text-zinc-500" : isGoalMet ? "text-emerald-500" : "text-white"
+                        )}>
+                          {!hasGoal ? '—' : isGoalMet ? `+${f(exceeded)}` : f(remaining)}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Circular Progress Indicator */}
+                  <div className="relative w-28 h-28 shrink-0 flex items-center justify-center">
+                    <svg className="w-28 h-28" viewBox="0 0 112 112" role="img" aria-label={`Daily sales goal progress: ${hasGoal ? Math.round(rawPercent) : 0}%`}>
+                      <circle
+                        cx="56"
+                        cy="56"
+                        r={radius}
+                        fill="none"
+                        stroke={theme === 'light' ? '#e2e8f0' : '#27272a'}
+                        strokeWidth="8"
+                      />
+                      <circle
+                        cx="56"
+                        cy="56"
+                        r={radius}
+                        fill="none"
+                        stroke={isGoalMet ? '#10b981' : (theme === 'light' ? '#006ce0' : '#0A84FF')}
+                        strokeWidth="8"
+                        strokeLinecap="round"
+                        strokeDasharray={circumference}
+                        strokeDashoffset={strokeDashoffset}
+                        transform="rotate(-90 56 56)"
+                        className="transition-all duration-500 ease-out"
+                      />
+                    </svg>
+                    <div className="absolute inset-0 flex flex-col items-center justify-center text-center px-2">
+                      <span className={cn(
+                        "text-xl font-bold tracking-tight",
+                        isGoalMet ? "text-emerald-500" : "text-white"
+                      )}>
+                        {hasGoal ? `${Math.round(rawPercent)}%` : '0%'}
+                      </span>
+                      <span className="rowina-mono text-[8px] text-zinc-500 uppercase tracking-widest mt-0.5">
+                        {!hasGoal ? 'NO GOAL' : isGoalMet ? 'GOAL MET' : 'TO TARGET'}
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })()}
+
+            {/* Period Breakdown Card (opens like Store item cards) */}
+            {(() => {
+              const periodLabel = timePeriod === 'daily'
+                ? 'TODAY'
+                : timePeriod === 'weekly'
+                  ? 'LAST 7 DAYS'
+                  : timePeriod === 'monthly'
+                    ? 'LAST 30 DAYS'
+                    : 'LAST YEAR';
+              const { salesCount, expensesCount } = stats.current.breakdown;
+              return (
+                <div
+                  role="button"
+                  tabIndex={0}
+                  onClick={() => setIsPortfolioBreakdownOpen(true)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setIsPortfolioBreakdownOpen(true);
+                    }
+                  }}
+                  className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center group cursor-pointer hover:border-rowina-blue/50 transition-all"
+                >
+                  <div>
+                    <h4 className="font-bold text-white mb-1">Period Financial Breakdown</h4>
+                    <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                      {periodLabel} • {salesCount} {salesCount === 1 ? 'SALE' : 'SALES'} • {expensesCount} {expensesCount === 1 ? 'EXPENSE' : 'EXPENSES'}
+                    </p>
+                    <p className={cn(
+                      "rowina-mono text-[9px] mt-2 uppercase",
+                      stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                    )}>
+                      NET PROFIT: {f(stats.current.netProfit)} ({stats.current.margin.toFixed(1)}% MARGIN)
+                    </p>
+                  </div>
+                  <div className="text-right flex items-center gap-3">
+                    <div>
+                      <div className="flex items-center justify-end gap-2">
+                        <span className="hidden sm:inline-block text-[10px] rowina-mono text-zinc-400 bg-zinc-800/80 px-2 py-0.5 rounded">
+                          EXP: {f(stats.current.totalExpenses)}
+                        </span>
+                        <p className="text-rowina-blue font-bold">{f(stats.current.revenue)}</p>
+                      </div>
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase mt-1">
+                        VIEW DETAILS
+                      </p>
+                    </div>
+                    <ChevronRight size={18} className="text-zinc-500 group-hover:text-rowina-blue group-hover:translate-x-0.5 transition-all shrink-0" />
+                  </div>
+                </div>
+              );
+            })()}
+
             {/* Weekly Performance Chart */}
             <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl space-y-6">
               <div className="flex justify-between items-center">
@@ -3645,35 +4321,36 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
               <div className="h-[200px] w-full">
                 <ResponsiveContainer width="100%" height="100%">
                   <BarChart data={chartData} margin={{ top: 0, right: 0, left: -20, bottom: 0 }}>
-                    <CartesianGrid strokeDasharray="3 3" stroke="#1a1a1a" vertical={false} />
+                    <CartesianGrid strokeDasharray="3 3" stroke={theme === 'light' ? '#e2e8f0' : '#1a1a1a'} vertical={false} />
                     <XAxis 
                       dataKey="name" 
-                      stroke="#333" 
+                      stroke={theme === 'light' ? '#64748b' : '#525252'} 
                       fontSize={10} 
                       tickLine={false} 
                       axisLine={false} 
                       dy={10}
                     />
                     <YAxis 
-                      stroke="#333" 
+                      stroke={theme === 'light' ? '#64748b' : '#525252'} 
                       fontSize={10} 
                       tickLine={false} 
                       axisLine={false} 
                       tickFormatter={(value) => `$${value}`}
                     />
                     <Tooltip 
-                      cursor={{ fill: 'rgba(255,255,255,0.05)' }}
+                      cursor={{ fill: theme === 'light' ? 'rgba(15,23,42,0.04)' : 'rgba(255,255,255,0.05)' }}
                       contentStyle={{ 
-                        backgroundColor: '#050505', 
-                        border: '1px solid #333', 
+                        backgroundColor: theme === 'light' ? '#ffffff' : '#050505', 
+                        border: theme === 'light' ? '1px solid #e2e8f0' : '1px solid #333', 
+                        color: theme === 'light' ? '#0f172a' : '#f5f5f5',
                         borderRadius: '12px',
                         fontSize: '10px',
                         fontFamily: 'JetBrains Mono'
                       }} 
                       itemStyle={{ padding: '2px 0' }}
                     />
-                    <Bar dataKey="sales" fill="#0A84FF" radius={[4, 4, 0, 0]} barSize={20} />
-                    <Bar dataKey="expenses" fill="#333" radius={[4, 4, 0, 0]} barSize={20} />
+                    <Bar dataKey="sales" fill={theme === 'light' ? '#006ce0' : '#0A84FF'} radius={[4, 4, 0, 0]} barSize={20} />
+                    <Bar dataKey="expenses" fill={theme === 'light' ? '#cbd5e1' : '#333'} radius={[4, 4, 0, 0]} barSize={20} />
                   </BarChart>
                 </ResponsiveContainer>
               </div>
@@ -3683,8 +4360,28 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
               <div className="flex justify-between items-center">
                 <h3 className="rowina-mono text-xs font-bold text-zinc-500 uppercase tracking-widest">Recent Activity</h3>
                 <div className="flex gap-2">
-                  <button onClick={() => requireAuth(() => setIsSaleModalOpen(true))} className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 py-1 rounded-full hover:bg-rowina-blue/10 transition-all">ADD SALE</button>
-                  <button onClick={() => requireAuth(() => setIsExpenseModalOpen(true))} className="text-[10px] rowina-mono text-zinc-500 border border-zinc-800 px-3 py-1 rounded-full hover:bg-white/5 transition-all">ADD EXPENSE</button>
+                  <button
+                    type="button"
+                    onClick={() => requireAuth(() => {
+                      closeAllModals();
+                      setSaleForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, discount: undefined, paymentMethod: 'Cash' });
+                      setIsSaleModalOpen(true);
+                    })}
+                    className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 py-1 rounded-full hover:bg-rowina-blue/10 transition-all cursor-pointer active:scale-95"
+                  >
+                    ADD SALE
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => requireAuth(() => {
+                      closeAllModals();
+                      setExpenseForm({ date: format(new Date(), 'yyyy-MM-dd'), description: '', category: 'Other', amount: undefined });
+                      setIsExpenseModalOpen(true);
+                    })}
+                    className="text-[10px] rowina-mono text-zinc-500 border border-zinc-800 px-3 py-1 rounded-full hover:bg-white/5 transition-all cursor-pointer active:scale-95"
+                  >
+                    ADD EXPENSE
+                  </button>
                 </div>
               </div>
               
@@ -3749,6 +4446,305 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                   );
                 })}
             </div>
+              </>
+            ) : (
+              (() => {
+                const periodLabel = timePeriod === 'daily'
+                  ? `Today • ${format(new Date(), 'MMM dd, yyyy')}`
+                  : timePeriod === 'weekly'
+                    ? 'Last 7 Days'
+                    : timePeriod === 'monthly'
+                      ? 'Last 30 Days'
+                      : 'Last Year';
+                const paymentLabel = paymentMethodFilter === 'ALL' ? 'All Payments' : paymentMethodFilter;
+                const b = stats.current.breakdown;
+                const expenseRatio = stats.current.revenue > 0 ? round((stats.current.totalExpenses / stats.current.revenue) * 100) : 0;
+                const cogsRatio = stats.current.revenue > 0 ? round((b.cogs / stats.current.revenue) * 100) : 0;
+
+                return (
+                  <div className="space-y-8">
+                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
+                      <button
+                        type="button"
+                        onClick={() => setIsPortfolioBreakdownOpen(false)}
+                        className="flex items-center gap-2 text-zinc-500 hover:text-white transition-colors rowina-mono text-[10px] font-bold cursor-pointer"
+                      >
+                        <ArrowLeft size={16} /> BACK TO PORTFOLIO
+                      </button>
+                      <div className="flex flex-wrap gap-3 w-full sm:w-auto">
+                        <div className="relative flex-1 sm:flex-none">
+                          <select
+                            value={timePeriod}
+                            onChange={(e) => setTimePeriod(e.target.value as any)}
+                            className="w-full bg-rowina-gray border border-zinc-800 rounded-2xl px-4 py-2 text-[10px] rowina-mono font-bold text-zinc-400 focus:text-white focus:border-rowina-blue outline-none appearance-none cursor-pointer transition-all uppercase pr-8"
+                          >
+                            <option value="daily">TODAY</option>
+                            <option value="weekly">LAST 7 DAYS</option>
+                            <option value="monthly">LAST 30 DAYS</option>
+                            <option value="yearly">LAST YEAR</option>
+                          </select>
+                          <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-600 pointer-events-none" size={12} />
+                        </div>
+                        <div className="relative flex-1 sm:flex-none">
+                          <select
+                            value={paymentMethodFilter}
+                            onChange={(e) => setPaymentMethodFilter(e.target.value as any)}
+                            className="w-full bg-rowina-gray border border-zinc-800 rounded-2xl px-4 py-2 text-[10px] rowina-mono font-bold text-zinc-400 focus:text-white focus:border-rowina-blue outline-none appearance-none cursor-pointer transition-all uppercase pr-8"
+                          >
+                            <option value="ALL">ALL PAYMENTS</option>
+                            <option value="Cash">CASH</option>
+                            <option value="Credit">CREDIT</option>
+                            <option value="Mobile Money Transfer">MOBILE MONEY</option>
+                            <option value="Cheque">CHEQUE</option>
+                            <option value="Bank">BANK</option>
+                          </select>
+                          <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-600 pointer-events-none" size={12} />
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-col sm:flex-row justify-between items-start sm:items-end gap-4">
+                      <div>
+                        <h2 className="text-2xl sm:text-4xl font-bold rowina-title mb-2">Financial Breakdown</h2>
+                        <p className="rowina-mono text-[10px] sm:text-xs text-zinc-500 uppercase tracking-widest">
+                          {periodLabel} • {paymentLabel}
+                        </p>
+                      </div>
+                      <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
+                        <div>
+                          <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Net Profit</p>
+                          <p className={cn(
+                            "text-xl sm:text-2xl font-bold leading-tight",
+                            stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                          )}>
+                            {f(stats.current.netProfit)}
+                          </p>
+                        </div>
+                        <div className="pl-4 border-l border-zinc-800 text-right">
+                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
+                          <p className={cn(
+                            "text-xs font-bold rowina-mono",
+                            stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
+                          )}>
+                            {stats.current.margin.toFixed(1)}%
+                          </p>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Detailed Breakdown Grid: Total Revenue, Total Expenses, Net Profit */}
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                      {/* Total Revenue */}
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                        <div className="space-y-5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Revenue</p>
+                              <p className="text-2xl sm:text-3xl font-bold text-rowina-blue mt-1 break-all">
+                                {f(stats.current.revenue)}
+                              </p>
+                            </div>
+                            <span className={cn(
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              stats.trends.revenue >= 0
+                                ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
+                                : "text-rose-500 border-rose-500/30 bg-rose-500/10"
+                            )}>
+                              {stats.trends.revenue >= 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+                              {Math.abs(stats.trends.revenue).toFixed(1)}%
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Gross Sales</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(b.grossSales)}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Discounts</p>
+                              <p className="text-sm font-bold text-rose-500 mt-0.5">
+                                {b.totalDiscounts > 0 ? `-${f(b.totalDiscounts)}` : f(0)}
+                              </p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Sales Count</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{b.salesCount}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Units Sold</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{b.unitsSold}</p>
+                            </div>
+                            <div className="col-span-2">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Avg Sale Value</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(b.avgSaleValue)}</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-4 border-t border-zinc-800/80 space-y-2">
+                          <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">By Payment Method</p>
+                          {b.paymentBreakdown.length === 0 ? (
+                            <p className="rowina-mono text-[10px] text-zinc-600">No sales recorded in this period.</p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {b.paymentBreakdown.map(item => (
+                                <div key={item.method} className="flex justify-between items-center text-xs">
+                                  <span className="rowina-mono text-[10px] text-zinc-400 uppercase truncate pr-2">
+                                    {item.method} ({item.count})
+                                  </span>
+                                  <span className="font-bold text-white shrink-0">{f(item.total)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Total Expenses */}
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                        <div className="space-y-5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Expenses</p>
+                              <p className="text-2xl sm:text-3xl font-bold text-white mt-1 break-all">
+                                {f(stats.current.totalExpenses)}
+                              </p>
+                            </div>
+                            <span className={cn(
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              stats.trends.expenses <= 0
+                                ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
+                                : "text-rose-500 border-rose-500/30 bg-rose-500/10"
+                            )}>
+                              {stats.trends.expenses >= 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+                              {Math.abs(stats.trends.expenses).toFixed(1)}%
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Operating Exp</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(stats.current.totalExpenses)}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Cost of Goods</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(b.cogs)}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Expense Entries</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{b.expensesCount}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Avg Expense</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(b.avgExpenseValue)}</p>
+                            </div>
+                            <div className="col-span-2">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Total Cost Outflow (COGS + Exp)</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(b.totalOutflow)}</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-4 border-t border-zinc-800/80 space-y-2">
+                          <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">By Category</p>
+                          {b.expenseCategoryBreakdown.length === 0 ? (
+                            <p className="rowina-mono text-[10px] text-zinc-600">No expenses recorded in this period.</p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {b.expenseCategoryBreakdown.map(item => (
+                                <div key={item.category} className="flex justify-between items-center text-xs">
+                                  <span className="rowina-mono text-[10px] text-zinc-400 uppercase truncate pr-2">
+                                    {item.category} ({item.count})
+                                  </span>
+                                  <span className="font-bold text-white shrink-0">{f(item.total)}</span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+
+                      {/* Net Profit */}
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                        <div className="space-y-5">
+                          <div className="flex items-start justify-between gap-2">
+                            <div>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Net Profit</p>
+                              <p className={cn(
+                                "text-2xl sm:text-3xl font-bold mt-1 break-all",
+                                stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                              )}>
+                                {f(stats.current.netProfit)}
+                              </p>
+                            </div>
+                            <span className={cn(
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              stats.trends.netProfit >= 0
+                                ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
+                                : "text-rose-500 border-rose-500/30 bg-rose-500/10"
+                            )}>
+                              {stats.trends.netProfit >= 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+                              {Math.abs(stats.trends.netProfit).toFixed(1)}%
+                            </span>
+                          </div>
+
+                          <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Gross Profit</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{f(stats.current.grossProfit)}</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Profit Margin</p>
+                              <p className={cn(
+                                "text-sm font-bold mt-0.5",
+                                stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
+                              )}>
+                                {stats.current.margin.toFixed(1)}%
+                              </p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">COGS % of Rev</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{cogsRatio.toFixed(1)}%</p>
+                            </div>
+                            <div>
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Exp % of Rev</p>
+                              <p className="text-sm font-bold text-white mt-0.5">{expenseRatio.toFixed(1)}%</p>
+                            </div>
+                          </div>
+                        </div>
+
+                        <div className="pt-4 border-t border-zinc-800/80 space-y-2">
+                          <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Profit Reconciliation</p>
+                          <div className="space-y-1.5 text-xs">
+                            <div className="flex justify-between items-center">
+                              <span className="rowina-mono text-[10px] text-zinc-400 uppercase">Revenue</span>
+                              <span className="font-bold text-rowina-blue">{f(stats.current.revenue)}</span>
+                            </div>
+                            <div className="flex justify-between items-center">
+                              <span className="rowina-mono text-[10px] text-zinc-400 uppercase">Less COGS</span>
+                              <span className="font-bold text-white">-{f(b.cogs)}</span>
+                            </div>
+                            <div className="flex justify-between items-center">
+                              <span className="rowina-mono text-[10px] text-zinc-400 uppercase">Less Expenses</span>
+                              <span className="font-bold text-white">-{f(stats.current.totalExpenses)}</span>
+                            </div>
+                            <div className="flex justify-between items-center pt-1.5 border-t border-zinc-800/60">
+                              <span className="rowina-mono text-[10px] font-bold text-white uppercase">Net Profit</span>
+                              <span className={cn(
+                                "font-bold",
+                                stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                              )}>
+                                {f(stats.current.netProfit)}
+                              </span>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()
+            )}
           </motion.div>
         )}
 
@@ -3764,26 +4760,44 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
               <>
                 <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
                   <h2 className="text-2xl font-bold rowina-title">Stock Store</h2>
-                  <div className="flex items-center gap-2 sm:gap-3">
+                  <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                    <button
+                      type="button"
+                      onClick={() => requireAuth(() => {
+                        closeAllModals();
+                        setQrScannerMode('sale');
+                        setIsQrScannerOpen(true);
+                      })}
+                      className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 bg-rowina-blue/10 px-3 sm:px-4 py-2 rounded-full hover:bg-rowina-blue hover:text-black transition-all flex items-center gap-2 cursor-pointer font-bold"
+                    >
+                      <QrCode size={14} /> SCAN QR
+                    </button>
                     <button 
-                      onClick={() => requireAuth(() => setIsCsvImportModalOpen(true))}
-                      className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 sm:px-4 py-2 rounded-full hover:bg-rowina-blue/10 transition-all flex items-center gap-2"
+                      type="button"
+                      onClick={() => requireAuth(() => { closeAllModals(); setIsCsvImportModalOpen(true); })}
+                      className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 sm:px-4 py-2 rounded-full hover:bg-rowina-blue/10 transition-all flex items-center gap-2 cursor-pointer"
                     >
                       <Upload size={14} /> IMPORT CSV
                     </button>
                     <button 
+                      type="button"
                       onClick={() => requireAuth(() => {
-                        setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: 0, unitCost: 0 });
-                        setModalSearch('');
+                        closeAllModals();
+                        setRestockForm({ date: format(new Date(), 'yyyy-MM-dd'), productId: '', quantity: undefined, unitCost: undefined });
                         setIsRestockModalOpen(true);
                       })}
-                      className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-3 sm:px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2"
+                      className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-3 sm:px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2 cursor-pointer"
                     >
                       <Package size={14} /> RESTOCK
                     </button>
                     <button 
-                      onClick={() => requireAuth(() => setIsProductModalOpen(true))}
-                      className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center"
+                      type="button"
+                      onClick={() => requireAuth(() => {
+                        closeAllModals();
+                        setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
+                        setIsProductModalOpen(true);
+                      })}
+                      className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
                     >
                       <Plus size={20} />
                     </button>
@@ -3809,7 +4823,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                         title={productsSearch ? "No matching products" : "No products found"}
                         description={productsSearch ? "Try checking for spelling or adjusting your filter" : "Your product catalog is empty. Populate your stock catalog to start trading."}
                         actionLabel="ADD PRODUCT"
-                        onAction={() => requireAuth(() => setIsProductModalOpen(true))}
+                        onAction={() => requireAuth(() => {
+                          closeAllModals();
+                          setProductForm({ name: '', category: 'General', unit: 'pcs', stockQuantity: undefined, buyingPrice: undefined, sellingPrice: undefined, lowStockThreshold: 5 });
+                          setIsProductModalOpen(true);
+                        })}
                       />
                     </div>
                   ) : (
@@ -3844,10 +4862,6 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                                   </span>
                                 )}
                                 <p className="text-rowina-blue font-bold">{f(product.sellingPrice)}</p>
-                              </div>
-                              <div className="flex gap-2 mt-2 opacity-0 group-hover:opacity-100 transition-opacity">
-                                <button onClick={(e) => { e.stopPropagation(); requireAuth(() => { setEditingProduct(product); setProductForm(product); setIsProductModalOpen(true); }); }} className="text-zinc-500 hover:text-white"><Edit3 size={14} /></button>
-                                <button onClick={(e) => { e.stopPropagation(); requireAuth(() => handleDeleteProduct(product.id)); }} className="text-zinc-500 hover:text-rose-500"><Trash2 size={14} /></button>
                               </div>
                             </div>
                           </div>
@@ -3981,13 +4995,29 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                               </div>
                             </div>
                           )}
-                          <button 
-                            onClick={() => requireAuth(() => { setEditingProduct(product); setProductForm(product); setIsProductModalOpen(true); })}
-                            className="text-zinc-400 hover:text-white p-3 rounded-full border border-zinc-800 hover:border-zinc-700 bg-zinc-900/60 hover:bg-zinc-900 transition-all flex items-center justify-center cursor-pointer shadow-sm self-center"
-                            title="Edit Product"
-                          >
-                            <Edit3 size={18} />
-                          </button>
+                          <div className="flex items-center gap-2 self-center">
+                            <button 
+                              type="button"
+                              onClick={() => requireAuth(() => {
+                                closeAllModals();
+                                setEditingProduct(product);
+                                setProductForm(product);
+                                setIsProductModalOpen(true);
+                              })}
+                              className="text-zinc-400 hover:text-white p-3 rounded-full border border-zinc-800 hover:border-zinc-700 bg-zinc-900/60 hover:bg-zinc-900 transition-all flex items-center justify-center cursor-pointer shadow-sm"
+                              title="Edit Product"
+                            >
+                              <Edit3 size={18} />
+                            </button>
+                            <button 
+                              type="button"
+                              onClick={() => requireAuth(() => handleDeleteProduct(product.id))}
+                              className="text-zinc-400 hover:text-rose-500 p-3 rounded-full border border-zinc-800 hover:border-rose-500/40 bg-zinc-900/60 hover:bg-rose-500/10 transition-all flex items-center justify-center cursor-pointer shadow-sm"
+                              title="Delete Product"
+                            >
+                              <Trash2 size={18} />
+                            </button>
+                          </div>
                         </div>
                       </div>
 
@@ -4033,24 +5063,24 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           <div className="h-60 sm:h-64 w-full">
                             <ResponsiveContainer width="100%" height="100%">
                               <LineChart data={last30DaysTrend} margin={{ top: 10, right: 12, left: -12, bottom: 0 }}>
-                                <CartesianGrid strokeDasharray="3 3" stroke="#27272a" vertical={false} />
+                                <CartesianGrid strokeDasharray="3 3" stroke={theme === 'light' ? '#e2e8f0' : '#27272a'} vertical={false} />
                                 <XAxis
                                   dataKey="date"
-                                  stroke="#71717a"
+                                  stroke={theme === 'light' ? '#64748b' : '#71717a'}
                                   fontSize={10}
                                   tickLine={false}
                                   axisLine={false}
                                   minTickGap={24}
                                 />
                                 <YAxis
-                                  stroke="#71717a"
+                                  stroke={theme === 'light' ? '#64748b' : '#71717a'}
                                   fontSize={10}
                                   tickLine={false}
                                   axisLine={false}
                                   tickFormatter={(val) => `${val}%`}
                                   domain={['auto', 'auto']}
                                 />
-                                <ReferenceLine y={defaultMargin} stroke="#3f3f46" strokeDasharray="4 4" />
+                                <ReferenceLine y={defaultMargin} stroke={theme === 'light' ? '#cbd5e1' : '#3f3f46'} strokeDasharray="4 4" />
                                 <Tooltip
                                   content={({ active, payload }) => {
                                     if (active && payload && payload.length) {
@@ -4096,12 +5126,12 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                                         cy={cy}
                                         r={4}
                                         fill={payload.margin >= 0 ? '#10b981' : '#f43f5e'}
-                                        stroke="#050505"
+                                        stroke={theme === 'light' ? '#ffffff' : '#050505'}
                                         strokeWidth={2}
                                       />
                                     );
                                   }}
-                                  activeDot={{ r: 5, fill: '#10b981', stroke: '#050505', strokeWidth: 2 }}
+                                  activeDot={{ r: 5, fill: '#10b981', stroke: theme === 'light' ? '#ffffff' : '#050505', strokeWidth: 2 }}
                                   isAnimationActive={true}
                                 />
                               </LineChart>
@@ -4109,6 +5139,8 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           </div>
                         </div>
                       )}
+
+                      <ProductQrLabelCard product={product} priceLabel={f(product.sellingPrice)} />
 
                       <div className="space-y-4">
                         <h3 className="rowina-mono text-xs font-bold text-zinc-500 uppercase tracking-widest">Sales History</h3>
@@ -4195,7 +5227,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                   const calendarDays = eachDayOfInterval({ start: startDate, end: endDate });
 
                   return calendarDays.map((day, i) => {
+                    const dayStr = format(day, 'yyyy-MM-dd');
                     const stats = getDayStats(day);
+                    const dayGoal = getGoalAmountForDate(dayStr);
+                    const goalMet = dayGoal > 0 && stats.revenue >= dayGoal;
+                    const barTarget = dayGoal > 0 ? dayGoal : 1000;
                     const isCurrentMonth = isSameMonth(day, monthStart);
                     const isSelected = selectedDate && isSameDay(day, selectedDate);
                     const isTodayDate = isToday(day);
@@ -4205,31 +5241,63 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                         key={day.toString()}
                         onClick={() => setSelectedDate(day)}
                         className={cn(
-                          "min-h-[80px] p-2 border-r border-b border-zinc-800/50 flex flex-col items-start transition-all relative group",
+                          "min-h-[86px] p-2 border-r border-b border-zinc-800/50 flex flex-col items-start transition-all relative group",
                           !isCurrentMonth && "opacity-20",
                           isSelected ? "bg-rowina-blue/10" : "hover:bg-white/5",
                           i % 7 === 6 && "border-r-0"
                         )}
                       >
-                        <span className={cn(
-                          "text-[10px] rowina-mono font-bold mb-1",
-                          isTodayDate ? "text-rowina-blue" : isSelected ? "text-white" : "text-zinc-500"
-                        )}>
-                          {format(day, 'd')}
-                        </span>
+                        <div className="w-full flex items-center justify-between gap-1 mb-1">
+                          <span className={cn(
+                            "text-[10px] rowina-mono font-bold",
+                            isTodayDate ? "text-rowina-blue" : isSelected ? "text-white" : "text-zinc-500"
+                          )}>
+                            {format(day, 'd')}
+                          </span>
+                          {dayGoal > 0 && (
+                            <span className={cn(
+                              "text-[6px] rowina-mono font-bold uppercase px-1 py-0.5 rounded",
+                              goalMet ? "bg-emerald-500/20 text-emerald-500" : "bg-rowina-blue/15 text-rowina-blue"
+                            )}>
+                              {goalMet ? 'MET' : 'GOAL'}
+                            </span>
+                          )}
+                        </div>
                         
-                        <div className="mt-auto w-full space-y-1">
-                          {stats.revenue > 0 && (
+                        <div className="mt-auto w-full space-y-1 text-left">
+                          {(stats.revenue > 0 || dayGoal > 0) && (
                             <div className="space-y-0.5">
-                              <div className="h-1 w-full bg-rowina-blue/20 rounded-full overflow-hidden">
-                                <div 
-                                  className="h-full bg-rowina-blue" 
-                                  style={{ width: `${Math.min((stats.revenue / 1000) * 100, 100)}%` }}
+                              <svg viewBox="0 0 100 4" className="w-full h-1 rounded-full overflow-hidden" aria-hidden="true">
+                                <rect
+                                  x="0"
+                                  y="0"
+                                  width="100"
+                                  height="4"
+                                  rx="2"
+                                  fill={theme === 'light' ? '#e2e8f0' : 'rgba(10, 132, 255, 0.2)'}
                                 />
-                              </div>
-                              <p className="text-[7px] rowina-mono text-rowina-blue font-bold">
-                                {f(stats.revenue)}
-                              </p>
+                                <rect
+                                  x="0"
+                                  y="0"
+                                  width={Math.min((stats.revenue / barTarget) * 100, 100)}
+                                  height="4"
+                                  rx="2"
+                                  fill={goalMet ? '#10b981' : (theme === 'light' ? '#006ce0' : '#0A84FF')}
+                                />
+                              </svg>
+                              {stats.revenue > 0 && (
+                                <p className={cn(
+                                  "text-[7px] rowina-mono font-bold truncate",
+                                  goalMet ? "text-emerald-500" : "text-rowina-blue"
+                                )}>
+                                  {f(stats.revenue)}
+                                </p>
+                              )}
+                              {dayGoal > 0 && (
+                                <p className="text-[6px] rowina-mono text-zinc-500 truncate">
+                                  / {f(dayGoal)}
+                                </p>
+                              )}
                             </div>
                           )}
                           {stats.restockCost > 0 && (
@@ -4259,7 +5327,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 animate={{ opacity: 1, y: 0 }}
                 className="space-y-6"
               >
-                <div className="flex justify-between items-center">
+                <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
                   <h3 className="rowina-mono text-xs font-bold text-rowina-blue tracking-widest uppercase">
                     LOGS FOR {format(selectedDate, 'MMMM dd, yyyy')}
                   </h3>
@@ -4281,6 +5349,90 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     )}
                   </div>
                 </div>
+
+                {/* Daily Sales Goal for Selected Calendar Date */}
+                {(() => {
+                  const selectedDateStr = format(selectedDate, 'yyyy-MM-dd');
+                  const dayRevenue = getDayStats(selectedDate).revenue;
+                  const savedGoal = getGoalAmountForDate(selectedDateStr);
+                  const pct = savedGoal > 0 ? round((dayRevenue / savedGoal) * 100) : 0;
+                  const met = savedGoal > 0 && dayRevenue >= savedGoal;
+
+                  return (
+                    <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+                      <div className="space-y-1">
+                        <div className="flex items-center gap-2">
+                          <Target size={15} className={met ? "text-emerald-500" : "text-rowina-blue"} />
+                          <h4 className="rowina-mono text-[10px] font-bold text-rowina-blue uppercase tracking-widest">
+                            Daily Sales Goal • {format(selectedDate, 'MMM dd, yyyy')}
+                          </h4>
+                          {savedGoal > 0 && (
+                            <span className={cn(
+                              "rowina-mono text-[8px] font-bold uppercase px-2 py-0.5 rounded-full border",
+                              met
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-500"
+                                : "border-rowina-blue/30 bg-rowina-blue/10 text-rowina-blue"
+                            )}>
+                              {met ? `MET (${Math.round(pct)}%)` : `${Math.round(pct)}%`}
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-xs text-zinc-400">
+                          {savedGoal > 0
+                            ? `Saved Target: ${f(savedGoal)} • Recorded Sales: ${f(dayRevenue)}`
+                            : `No sales goal saved for this date yet. Recorded Sales: ${f(dayRevenue)}`}
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                        <div className="relative flex-1 md:w-44">
+                          <span className="absolute left-3 top-1/2 -translate-y-1/2 rowina-mono text-[10px] font-bold text-zinc-500 uppercase pointer-events-none">
+                            {currencyCode}
+                          </span>
+                          <input
+                            type="number"
+                            min="0"
+                            step="any"
+                            value={calendarGoalInput}
+                            onChange={(e) => {
+                              const val = e.target.value;
+                              if (val === '' || Number(val) >= 0) setCalendarGoalInput(val);
+                            }}
+                            onKeyDown={(e) => {
+                              if (e.key === 'Enter') {
+                                e.preventDefault();
+                                saveDailyGoalToCalendar(selectedDateStr, calendarGoalInput);
+                              }
+                            }}
+                            placeholder="TARGET..."
+                            aria-label="Selected date sales goal"
+                            className="w-full bg-rowina-black border border-zinc-800 rounded-xl pl-12 pr-3 py-2 text-xs font-bold text-white outline-none focus:border-rowina-blue"
+                          />
+                        </div>
+                        <button
+                          type="button"
+                          disabled={isSavingGoal}
+                          onClick={() => saveDailyGoalToCalendar(selectedDateStr, calendarGoalInput)}
+                          className="px-4 py-2 rounded-xl rowina-mono text-[10px] font-bold uppercase tracking-widest bg-rowina-blue text-black hover:opacity-90 transition-all cursor-pointer disabled:opacity-50"
+                        >
+                          {isSavingGoal ? 'SAVING...' : 'SAVE GOAL'}
+                        </button>
+                        {savedGoal > 0 && (
+                          <button
+                            type="button"
+                            disabled={isSavingGoal}
+                            onClick={() => {
+                              setCalendarGoalInput('');
+                              saveDailyGoalToCalendar(selectedDateStr, '');
+                            }}
+                            className="px-3 py-2 rounded-xl rowina-mono text-[10px] font-bold uppercase tracking-widest border border-zinc-800 text-zinc-400 hover:text-rose-500 hover:border-rose-500/30 transition-all cursor-pointer"
+                          >
+                            CLEAR
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
 
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                   <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl space-y-4">
@@ -4351,6 +5503,351 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 </div>
               </motion.div>
             )}
+          </motion.div>
+        )}
+
+        {activeTab === 'history' && (
+          <motion.div
+            key="history"
+            initial={{ opacity: 0, y: 10 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: -10 }}
+            className="space-y-8"
+          >
+            {(() => {
+              const todayStr = format(new Date(), 'yyyy-MM-dd');
+              const daySales = sales.filter(s => s.date === historyDate);
+              const dayExpenses = expenses.filter(e => e.date === historyDate);
+              const dayRestocks = restocks.filter(r => r.date === historyDate);
+              const dayClientTxs = clientTransactions.filter(t => t.date === historyDate);
+              const dayInvoices = invoices.filter(inv => inv.date === historyDate);
+              const dayQuotations = quotations.filter(q => q.date === historyDate);
+
+              const dayRevenue = round(daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0));
+              const dayExpenseTotal = round(dayExpenses.reduce((acc, e) => acc + e.amount, 0));
+              const dayRestockCost = round(dayRestocks.reduce((acc, r) => acc + (r.quantity * r.unitCost), 0));
+              const totalDocumentsCount = daySales.length + dayInvoices.length + dayQuotations.length;
+              const activityEntriesCount = daySales.length + dayExpenses.length + dayRestocks.length + dayClientTxs.length;
+
+              return (
+                <>
+                  <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <div>
+                      <div className="flex items-center gap-2.5">
+                        <History size={22} className="text-rowina-blue" />
+                        <h2 className="text-2xl font-bold rowina-title">Daily History</h2>
+                      </div>
+                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">
+                        Activity &amp; Documents for {format(parseISO(historyDate), 'MMMM dd, yyyy')}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
+                      <input
+                        type="date"
+                        value={historyDate}
+                        onChange={(e) => {
+                          if (e.target.value) setHistoryDate(e.target.value);
+                        }}
+                        aria-label="History date"
+                        className="bg-rowina-gray border border-zinc-800 rounded-2xl px-4 py-2 text-[10px] rowina-mono font-bold text-white focus:border-rowina-blue outline-none cursor-pointer"
+                      />
+                      {historyDate !== todayStr && (
+                        <button
+                          type="button"
+                          onClick={() => setHistoryDate(todayStr)}
+                          className="px-4 py-2 rounded-2xl text-[10px] rowina-mono font-bold uppercase tracking-widest border border-rowina-blue/30 text-rowina-blue hover:bg-rowina-blue/10 transition-all cursor-pointer"
+                        >
+                          TODAY
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Filter Tabs */}
+                  <div className="flex gap-4 border-b border-zinc-800 pb-2">
+                    {([
+                      { id: 'ALL', label: `ALL (${activityEntriesCount + dayInvoices.length + dayQuotations.length})` },
+                      { id: 'ACTIVITY', label: `RECENT ACTIVITY (${activityEntriesCount})` },
+                      { id: 'DOCUMENTS', label: `DOCUMENTS (${totalDocumentsCount})` }
+                    ] as const).map(item => (
+                      <button
+                        key={item.id}
+                        type="button"
+                        onClick={() => setHistoryFilter(item.id)}
+                        className={cn(
+                          "pb-2 rowina-mono text-[10px] font-bold tracking-widest transition-all px-2 cursor-pointer",
+                          historyFilter === item.id ? "text-rowina-blue border-b-2 border-rowina-blue" : "text-zinc-500 hover:text-zinc-300"
+                        )}
+                      >
+                        {item.label}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Summary Cards */}
+                  <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
+                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Sales ({daySales.length})</p>
+                      <p className="text-xl font-bold text-rowina-blue mt-1">{f(dayRevenue)}</p>
+                    </div>
+                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Expenses ({dayExpenses.length})</p>
+                      <p className="text-xl font-bold text-white mt-1">{f(dayExpenseTotal)}</p>
+                    </div>
+                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Restocks ({dayRestocks.length})</p>
+                      <p className="text-xl font-bold text-emerald-500 mt-1">{f(dayRestockCost)}</p>
+                    </div>
+                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Documents</p>
+                      <p className="text-xl font-bold text-white mt-1">{totalDocumentsCount}</p>
+                    </div>
+                  </div>
+
+                  {/* Recent Activity for the Day */}
+                  {historyFilter !== 'DOCUMENTS' && (
+                    <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl space-y-4">
+                      <div className="flex justify-between items-center">
+                        <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
+                          Recent Activity for the Day
+                        </h3>
+                        <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                          {activityEntriesCount} {activityEntriesCount === 1 ? 'ENTRY' : 'ENTRIES'}
+                        </span>
+                      </div>
+
+                      {activityEntriesCount === 0 ? (
+                        <EmptyState
+                          icon={Activity}
+                          title="No Activity Recorded"
+                          description={`No sales, expenses, restocks, or ledger entries were recorded on ${format(parseISO(historyDate), 'MMM dd, yyyy')}.`}
+                        />
+                      ) : (
+                        <div className="divide-y divide-zinc-800/60">
+                          {daySales.map(sale => {
+                            const product = products.find(p => p.id === sale.productId);
+                            return (
+                              <div key={`sale-${sale.id}`} className="flex justify-between items-center py-4">
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <div className="p-2 rounded-lg bg-rowina-blue/10 text-rowina-blue shrink-0">
+                                    <ShoppingCart size={16} />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
+                                    <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                                      SALE • QTY: {sale.quantity} • {sale.paymentMethod}
+                                      {sale.discount > 0 ? ` • DISC: ${f(sale.discount)}` : ''}
+                                    </p>
+                                  </div>
+                                </div>
+                                <p className="font-bold text-rowina-blue shrink-0 ml-3">
+                                  +{f(sale.quantity * sale.sellingPrice - sale.discount)}
+                                </p>
+                              </div>
+                            );
+                          })}
+
+                          {dayExpenses.map(exp => (
+                            <div key={`exp-${exp.id}`} className="flex justify-between items-center py-4">
+                              <div className="flex items-center gap-4 min-w-0">
+                                <div className="p-2 rounded-lg bg-zinc-800 text-zinc-400 shrink-0">
+                                  <ReceiptIndianRupee size={16} />
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="text-sm font-bold text-white truncate">{exp.description}</p>
+                                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">EXPENSE • {exp.category}</p>
+                                </div>
+                              </div>
+                              <p className="font-bold text-rose-500 shrink-0 ml-3">-{f(exp.amount)}</p>
+                            </div>
+                          ))}
+
+                          {dayRestocks.map(restock => {
+                            const product = products.find(p => p.id === restock.productId);
+                            return (
+                              <div key={`restock-${restock.id}`} className="flex justify-between items-center py-4">
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-500 shrink-0">
+                                    <Package size={16} />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
+                                    <p className="rowina-mono text-[9px] text-emerald-500/80 uppercase">
+                                      RESTOCK • +{restock.quantity} {product?.unit || 'units'} ({f(restock.unitCost)}/ea)
+                                    </p>
+                                  </div>
+                                </div>
+                                <p className="font-bold text-emerald-500 shrink-0 ml-3">
+                                  {f(restock.quantity * restock.unitCost)}
+                                </p>
+                              </div>
+                            );
+                          })}
+
+                          {dayClientTxs.map(tx => {
+                            const client = clients.find(c => c.id === tx.clientId);
+                            return (
+                              <div key={`tx-${tx.id}`} className="flex justify-between items-center py-4">
+                                <div className="flex items-center gap-4 min-w-0">
+                                  <div className={cn(
+                                    "p-2 rounded-lg shrink-0",
+                                    tx.type === 'PAYMENT' ? "bg-emerald-500/10 text-emerald-500" : "bg-rose-500/10 text-rose-500"
+                                  )}>
+                                    <Users size={16} />
+                                  </div>
+                                  <div className="min-w-0">
+                                    <p className="text-sm font-bold text-white truncate">
+                                      {client?.name || 'Client'} — {tx.description}
+                                    </p>
+                                    <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                                      CLIENT {tx.type}
+                                    </p>
+                                  </div>
+                                </div>
+                                <p className={cn(
+                                  "font-bold shrink-0 ml-3",
+                                  tx.type === 'PAYMENT' ? "text-emerald-500" : "text-rose-500"
+                                )}>
+                                  {tx.type === 'PAYMENT' ? '+' : '-'}{f(tx.amount)}
+                                </p>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Documents of the Day */}
+                  {historyFilter !== 'ACTIVITY' && (
+                    <div className="space-y-4">
+                      <div className="flex justify-between items-center">
+                        <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
+                          Documents of the Day
+                        </h3>
+                        <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                          {daySales.length} RECEIPTS • {dayInvoices.length} INVOICES • {dayQuotations.length} QUOTES
+                        </span>
+                      </div>
+
+                      {totalDocumentsCount === 0 ? (
+                        <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl">
+                          <EmptyState
+                            icon={FileText}
+                            title="No Documents for This Day"
+                            description={`No receipts, invoices, or quotations were issued on ${format(parseISO(historyDate), 'MMM dd, yyyy')}.`}
+                          />
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 gap-4">
+                          {daySales.map(sale => {
+                            const product = products.find(p => p.id === sale.productId);
+                            return (
+                              <div key={`doc-rec-${sale.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
+                                <div>
+                                  <div className="flex items-center gap-2 mb-1">
+                                    <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
+                                      RECEIPT
+                                    </span>
+                                    <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                      {format(parseISO(sale.date), 'MMM dd, yyyy')}
+                                    </p>
+                                  </div>
+                                  <h4 className="font-bold text-white text-lg">{product?.name || 'Unknown Item'}</h4>
+                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                    METHOD: {sale.paymentMethod} • QTY: {sale.quantity}
+                                  </p>
+                                </div>
+                                <div className="text-right">
+                                  <p className="text-xl font-bold text-rowina-blue">
+                                    {f(sale.quantity * sale.sellingPrice - sale.discount)}
+                                  </p>
+                                  <p className="rowina-mono text-[8px] font-bold text-zinc-500 mt-2 uppercase">
+                                    ISSUED RECEIPT
+                                  </p>
+                                </div>
+                              </div>
+                            );
+                          })}
+
+                          {dayInvoices.map(inv => (
+                            <div key={`doc-inv-${inv.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
+                              <div>
+                                <div className="flex items-center gap-2 mb-1">
+                                  <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-emerald-500/20 text-emerald-500">
+                                    INVOICE
+                                  </span>
+                                  <span className={cn(
+                                    "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
+                                    inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" :
+                                    inv.status === 'Overdue' ? "bg-rose-500/20 text-rose-500" : "bg-rowina-blue/20 text-rowina-blue"
+                                  )}>
+                                    {inv.status}
+                                  </span>
+                                  <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                    {format(parseISO(inv.date), 'MMM dd, yyyy')}
+                                  </p>
+                                </div>
+                                <h4 className="font-bold text-white text-lg">{inv.clientName}</h4>
+                                <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                  {inv.items.length} ITEMS • BAL: {f(inv.totalAmount - inv.paidAmount)}
+                                </p>
+                              </div>
+                              <div className="text-right">
+                                <p className="text-xl font-bold text-white">{f(inv.totalAmount)}</p>
+                                {inv.status !== 'Paid' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handlePayInvoice(inv)}
+                                    className="mt-2 px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
+                                  >
+                                    PAY
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+
+                          {dayQuotations.map(q => (
+                            <div key={`doc-q-${q.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
+                              <div>
+                                <div className="flex items-center gap-2 mb-1">
+                                  <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-300">
+                                    QUOTATION
+                                  </span>
+                                  <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
+                                    {q.status}
+                                  </span>
+                                  <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                    {format(parseISO(q.date), 'MMM dd, yyyy')}
+                                  </p>
+                                </div>
+                                <h4 className="font-bold text-white text-lg">{q.clientName}</h4>
+                                <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                  {q.items.length} ITEMS • EXPIRES: {q.expiryDate || 'N/A'}
+                                </p>
+                              </div>
+                              <div className="text-right">
+                                <p className="text-xl font-bold text-white">{f(q.totalAmount)}</p>
+                                {q.status !== 'Accepted' && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleConvertQuotationToInvoice(q)}
+                                    className="mt-2 px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
+                                  >
+                                    CONVERT
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
           </motion.div>
         )}
 
@@ -5110,126 +6607,6 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             </div>
 
             <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-8">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-4 text-rowina-blue">
-                  <Fingerprint size={32} />
-                  <div>
-                    <h3 className="text-white font-bold text-lg">Two-Factor Authentication (2FA)</h3>
-                    <p className="text-zinc-500 text-xs max-w-md">Add an extra layer of security using Google Authenticator or any TOTP compatible app.</p>
-                  </div>
-                </div>
-                <div className={cn(
-                  "px-3 py-1 rounded-full text-[8px] rowina-mono font-bold uppercase tracking-widest",
-                  userProfile?.otpEnabled ? "bg-emerald-500/10 text-emerald-500" : "bg-zinc-800 text-zinc-500"
-                )}>
-                  {userProfile?.otpEnabled ? "Protected" : "Vulnerable"}
-                </div>
-              </div>
-
-              <div className="space-y-6">
-                {userProfile?.otpEnabled ? (
-                  <div className="bg-emerald-500/5 border border-emerald-500/10 p-6 rounded-3xl space-y-4">
-                    <div className="flex items-start gap-4">
-                      <div className="w-10 h-10 rounded-xl bg-emerald-500/20 flex items-center justify-center text-emerald-500">
-                        <CheckCircle size={24} />
-                      </div>
-                      <div className="space-y-1">
-                        <p className="text-white text-sm font-bold">Authentication Protocol Active</p>
-                        <p className="text-zinc-500 text-xs">Your account is secured with biometric-grade TOTP verification. Every login now mandates a unique verification vector.</p>
-                      </div>
-                    </div>
-                    <button 
-                      onClick={handleDisableOtp}
-                      className="w-full py-4 rounded-xl font-bold rowina-mono text-[9px] tracking-[0.2em] text-rose-500 hover:bg-rose-500/10 transition-all border border-rose-500/10 uppercase"
-                    >
-                      Deactivate 2FA Protocol
-                    </button>
-                  </div>
-                ) : otpSetupStep === 'QR' ? (
-                  <div className="bg-zinc-900 border border-zinc-800 p-8 rounded-[32px] space-y-8 text-center animate-in fade-in zoom-in-95">
-                    <div className="space-y-2">
-                       <h4 className="text-white font-bold rowina-mono text-xs uppercase tracking-widest">Scan Secure Vector</h4>
-                       <p className="text-zinc-500 text-[10px] leading-relaxed">Use Google Authenticator to scan this QR code. It contains your unique encrypted secret key.</p>
-                    </div>
-                    
-                    <div className="bg-white p-4 rounded-3xl inline-block mx-auto shadow-2xl">
-                      <img src={otpQrCode} alt="OTP QR Code" className="w-48 h-48" />
-                    </div>
-
-                    <div className="space-y-2">
-                      <p className="text-zinc-600 text-[8px] rowina-mono uppercase tracking-widest">Manual Setup Key:</p>
-                      <code className="text-rowina-blue text-xs font-mono break-all bg-black/40 p-2 rounded-lg block border border-zinc-800">
-                        {typeof otpSecretRaw === 'string' && otpSecretRaw.includes(':') ? otpSecretRaw.split(':')[1]?.substring(0, 32) : 'GENERATING...'}...
-                      </code>
-                    </div>
-
-                    <button 
-                      onClick={() => setOtpSetupStep('VERIFY')}
-                      className="w-full py-4 rounded-2xl font-bold rowina-mono text-xs tracking-widest uppercase rowina-pill-active shadow-lg shadow-rowina-blue/20"
-                    >
-                      Vector Scanned Successfully →
-                    </button>
-                  </div>
-                ) : otpSetupStep === 'VERIFY' ? (
-                  <div className="bg-zinc-900 border border-zinc-800 p-8 rounded-[32px] space-y-8 text-center animate-in slide-in-from-right-4">
-                    <div className="space-y-2">
-                       <h4 className="text-white font-bold rowina-mono text-xs uppercase tracking-widest">Validation Test</h4>
-                       <p className="text-zinc-500 text-[10px] leading-relaxed">Enter the 6-digit code currently displayed in your Authenticator app to confirm link.</p>
-                    </div>
-
-                    <input 
-                      type="text" 
-                      maxLength={6}
-                      placeholder="000000"
-                      value={otpToken}
-                      onChange={e => setOtpToken(e.target.value.replace(/\D/g, ''))}
-                      className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-5 text-3xl text-center tracking-[0.4em] font-bold text-rowina-blue focus:border-rowina-blue outline-none transition-all placeholder:text-zinc-900 shadow-inner"
-                    />
-
-                    {otpVerifyError && (
-                      <div className="bg-rose-500/10 border border-rose-500/20 p-4 rounded-xl">
-                        <p className="text-rose-500 text-[8px] rowina-mono font-bold uppercase tracking-widest">{otpVerifyError}</p>
-                      </div>
-                    )}
-
-                    <div className="grid grid-cols-2 gap-4">
-                      <button 
-                        onClick={() => setOtpSetupStep('QR')}
-                        className="py-4 rounded-2xl font-bold rowina-mono text-[9px] tracking-widest uppercase text-zinc-500 border border-zinc-800"
-                      >
-                        ← Back to QR
-                      </button>
-                      <button 
-                        onClick={handleConfirmOtpSetup}
-                        disabled={isLoggingIn || otpToken.length !== 6}
-                        className="py-4 rounded-2xl font-bold rowina-mono text-[9px] tracking-widest uppercase rowina-pill-active disabled:opacity-30"
-                      >
-                        {isLoggingIn ? 'Validating...' : 'Verify & Activate'}
-                      </button>
-                    </div>
-                  </div>
-                ) : (
-                  <button 
-                    onClick={handleSetupOtp}
-                    disabled={isLoggingIn}
-                    className="w-full flex items-center justify-center gap-4 bg-zinc-900 border border-zinc-800 py-6 rounded-3xl hover:border-rowina-blue transition-all group shadow-inner"
-                  >
-                    <div className="w-12 h-12 bg-rowina-blue/10 rounded-2xl flex items-center justify-center text-rowina-blue group-hover:scale-110 transition-transform">
-                      <Shield size={24} />
-                    </div>
-                    <div className="text-left">
-                      <p className="text-white font-bold text-sm">Initiate 2FA Protocol</p>
-                      <p className="text-zinc-600 text-[10px] rowina-mono uppercase tracking-widest">Upgrade account defensive matrix</p>
-                    </div>
-                    <div className="ml-auto mr-4 text-zinc-700">
-                      <ChevronRight size={20} />
-                    </div>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-8">
               <div className="flex items-center gap-4 text-rowina-blue">
                 <Fingerprint size={32} />
                 <div>
@@ -5291,6 +6668,49 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 </button>
               </div>
             </div>
+
+            {user?.email && !user.providerData?.some(p => p.providerId === 'password') && (
+              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
+                <div className="flex items-center gap-4 text-rowina-blue">
+                  <Key size={30} />
+                  <div>
+                    <h3 className="text-white font-bold">Enable Email &amp; Password Login</h3>
+                    <p className="text-zinc-500 text-xs">
+                      Your account ({user.email}) currently uses Google Sign-In only. Link a password so you can also sign in directly with email and password.
+                    </p>
+                  </div>
+                </div>
+
+                <form onSubmit={handleLinkEmailPassword} className="space-y-4">
+                  <input
+                    type="password"
+                    minLength={6}
+                    placeholder="CREATE PASSWORD (MIN 6 CHARS)"
+                    value={linkPasswordValue}
+                    onChange={(e) => setLinkPasswordValue(e.target.value)}
+                    className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none transition-all"
+                    required
+                  />
+                  {linkPasswordStatus && (
+                    <div className={cn(
+                      "p-4 rounded-xl text-[10px] rowina-mono font-bold uppercase tracking-wider",
+                      linkPasswordStatus.type === 'success'
+                        ? "bg-emerald-500/10 border border-emerald-500/20 text-emerald-500"
+                        : "bg-rose-500/10 border border-rose-500/20 text-rose-500"
+                    )}>
+                      {linkPasswordStatus.text}
+                    </div>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={isLinkingPassword}
+                    className="w-full py-4 rounded-2xl font-bold rowina-mono text-xs tracking-widest uppercase rowina-pill-active transition-all disabled:opacity-50"
+                  >
+                    {isLinkingPassword ? 'Linking Password...' : 'Link Password to Account'}
+                  </button>
+                </form>
+              </div>
+            )}
           </motion.div>
         )}
 
@@ -5305,12 +6725,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             <div className="flex justify-between items-center">
               <h2 className="text-2xl font-bold rowina-title">Staff Command</h2>
               <button 
+                type="button"
                 onClick={() => {
+                  closeAllModals();
                   setEditingStaff(null);
                   setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
                   setIsStaffModalOpen(true);
                 }}
-                className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center"
+                className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
               >
                 <Plus size={20} />
               </button>
@@ -5328,77 +6750,134 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             </div>
 
             <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
-              {staff
-                .filter(s => s.email.toLowerCase().includes(staffSearch.toLowerCase()) || (s.displayName || '').toLowerCase().includes(staffSearch.toLowerCase()))
-                .map(member => (
-                  <div key={member.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                    <div className="flex items-center gap-4">
-                      <div className="w-12 h-12 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-400">
-                        <Users size={24} />
+              {(() => {
+                const filteredStaff = staff.filter(s =>
+                  (s.email || '').toLowerCase().includes(staffSearch.toLowerCase()) ||
+                  (s.displayName || '').toLowerCase().includes(staffSearch.toLowerCase())
+                );
+                if (filteredStaff.length === 0) {
+                  return (
+                    <div className="col-span-full bg-rowina-gray border border-zinc-800 p-12 rounded-[40px] text-center space-y-4">
+                      <div className="w-16 h-16 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-500 mx-auto">
+                        <Users size={32} />
                       </div>
                       <div>
-                        <h4 className="font-bold text-white text-sm">{member.displayName || 'Unnamed Staff'}</h4>
-                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase">{member.email}</p>
+                        <h3 className="text-lg font-bold text-white">
+                          {staffSearch ? 'No Matching Staff' : 'No Staff Authorized'}
+                        </h3>
+                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">
+                          {staffSearch ? 'Try adjusting your search query' : 'Authorize your first team member to assign stores & access'}
+                        </p>
+                      </div>
+                      {!staffSearch && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAllModals();
+                            setEditingStaff(null);
+                            setStaffForm({ email: '', role: 'employee', displayName: '', assignedStoreIds: [], tempPassword: '' });
+                            setIsStaffModalOpen(true);
+                          }}
+                          className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold cursor-pointer active:scale-95 transition-transform"
+                        >
+                          AUTHORIZE STAFF
+                        </button>
+                      )}
+                    </div>
+                  );
+                }
+
+                return filteredStaff.map(member => (
+                  <div key={member.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center gap-3">
+                    <div className="flex items-center gap-4 min-w-0">
+                      <div className="w-12 h-12 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-400 shrink-0">
+                        <Users size={24} />
+                      </div>
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <h4 className="font-bold text-white text-sm truncate">{member.displayName || 'Unnamed Staff'}</h4>
+                          <span className={cn(
+                            "px-2 py-0.5 rounded text-[7px] font-bold rowina-mono uppercase",
+                            member.id.includes('@') ? "bg-amber-500/10 text-amber-400" : "bg-emerald-500/10 text-emerald-400"
+                          )}>
+                            {member.id.includes('@') ? 'PENDING LOGIN' : 'ACTIVE'}
+                          </span>
+                        </div>
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">{member.email}</p>
                         {member.tempPassword && (
                           <div className="flex items-center gap-1 mt-1">
                             <span className="rowina-mono text-[8px] text-zinc-500 uppercase tracking-tighter">PWD:</span>
                             <span className="rowina-mono text-[8px] text-rowina-blue/70 uppercase"> {member.tempPassword}</span>
                           </div>
                         )}
-                        <div className="flex flex-wrap gap-1 mt-1">
+                        <div className="flex flex-wrap gap-1 mt-1.5">
                           <button 
+                            type="button"
                             onClick={async () => {
                               try {
                                 const newRole: UserRole = member.role === 'executive' ? 'employee' : 'executive';
                                 await updateDoc(doc(db, 'users', member.id), { role: newRole });
+                                setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
+                                setGlobalSuccess(`${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`);
                               } catch (err) {
+                                setGlobalError("Failed to update staff role.");
                                 handleFirestoreError(err, OperationType.UPDATE, `users/${member.id}`);
                               }
                             }}
                             className={cn(
-                              "px-2 py-0.5 rounded text-[8px] font-bold rowina-mono uppercase transition-all hover:scale-105",
+                              "px-2 py-0.5 rounded text-[8px] font-bold rowina-mono uppercase transition-all hover:scale-105 cursor-pointer",
                               member.role === 'executive' ? "bg-rowina-blue/10 text-rowina-blue" : "bg-zinc-800 text-zinc-500"
                             )}
                           >
                             {member.role === 'executive' ? 'EXEC' : 'STAFF'}
                           </button>
-                          {member.assignedStoreIds?.map(storeId => {
-                            const store = stores.find(s => s.id === storeId);
-                            return store ? (
-                              <span key={storeId} className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[8px] font-bold rowina-mono uppercase">
-                                {store.name}
-                              </span>
-                            ) : null;
-                          })}
+                          {member.assignedStoreIds && member.assignedStoreIds.length > 0 ? (
+                            member.assignedStoreIds.map(storeId => {
+                              const store = stores.find(s => s.id === storeId);
+                              return store ? (
+                                <span key={storeId} className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[8px] font-bold rowina-mono uppercase">
+                                  {store.name}
+                                </span>
+                              ) : null;
+                            })
+                          ) : (
+                            <span className="px-2 py-0.5 rounded bg-zinc-900 text-zinc-600 text-[8px] font-bold rowina-mono uppercase">
+                              {member.role === 'executive' ? 'ALL STORES' : 'NO STORES ASSIGNED'}
+                            </span>
+                          )}
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex items-center gap-2 shrink-0">
                       <button 
+                        type="button"
                         onClick={() => {
+                          closeAllModals();
                           setEditingStaff(member);
                           setStaffForm({ 
-                            email: member.email, 
-                            role: member.role, 
+                            email: member.email || '', 
+                            role: member.role || 'employee', 
                             displayName: member.displayName || '',
                             assignedStoreIds: member.assignedStoreIds || [],
                             tempPassword: member.tempPassword || ''
                           });
                           setIsStaffModalOpen(true);
                         }}
-                        className="p-2 text-zinc-500 hover:text-rowina-blue transition-colors"
+                        className="p-2 text-zinc-500 hover:text-rowina-blue transition-colors cursor-pointer"
                       >
                         <Edit2 size={16} />
                       </button>
                       <button 
+                        type="button"
                         onClick={() => handleDeleteStaff(member.id)}
-                        className="p-2 text-zinc-500 hover:text-rose-500 transition-colors"
+                        className="p-2 text-zinc-500 hover:text-rose-500 transition-colors cursor-pointer"
                       >
                         <Trash2 size={16} />
                       </button>
                     </div>
                   </div>
-                ))}
+                ));
+              })()}
             </div>
           </motion.div>
         )}
@@ -5413,12 +6892,13 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
             <div className="flex justify-between items-center">
               <h2 className="text-2xl font-bold rowina-title">Store Command</h2>
               <button 
+                type="button"
                 onClick={() => {
-                  setEditingStore(null);
+                  closeAllModals();
                   setStoreForm({ name: '', location: '' });
                   setIsStoreModalOpen(true);
                 }}
-                className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center"
+                className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
               >
                 <Plus size={20} />
               </button>
@@ -5435,12 +6915,13 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Initialize your first store to begin</p>
                   </div>
                   <button 
+                    type="button"
                     onClick={() => {
-                      setEditingStore(null);
+                      closeAllModals();
                       setStoreForm({ name: '', location: '' });
                       setIsStoreModalOpen(true);
                     }}
-                    className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold"
+                    className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold cursor-pointer active:scale-95 transition-transform"
                   >
                     INITIALIZE STORE
                   </button>
@@ -5459,25 +6940,28 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     </div>
                     <div className="flex items-center gap-2">
                       <button 
+                        type="button"
                         onClick={() => {
                           if (isSubmitting) return;
+                          closeAllModals();
                           setEditingStore(store);
                           setStoreForm({ name: store.name, location: store.location || '' });
                           setIsStoreModalOpen(true);
                         }}
                         disabled={isSubmitting}
                         className={cn(
-                          "p-2 transition-colors",
+                          "p-2 transition-colors cursor-pointer",
                           isSubmitting ? "text-zinc-800 cursor-not-allowed" : "text-zinc-500 hover:text-rowina-blue"
                         )}
                       >
                         <Edit2 size={16} />
                       </button>
                       <button 
+                        type="button"
                         onClick={() => !isSubmitting && handleDeleteStore(store.id)}
                         disabled={isSubmitting}
                         className={cn(
-                          "p-2 transition-colors",
+                          "p-2 transition-colors cursor-pointer",
                           isSubmitting ? "text-zinc-800 cursor-not-allowed" : "text-zinc-500 hover:text-rose-500"
                         )}
                       >
@@ -5856,7 +7340,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
       <AnimatePresence>
         {(isProductModalOpen || isSaleModalOpen || isExpenseModalOpen || isRestockModalOpen || isAlertModalOpen || isClientModalOpen || isClientTransactionModalOpen || isStaffModalOpen || isStoreModalOpen || isSupportModalOpen || isQuotationModalOpen || isInvoiceModalOpen) && (
           <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
-            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={() => { setIsProductModalOpen(false); setIsSaleModalOpen(false); setIsExpenseModalOpen(false); setIsRestockModalOpen(false); setIsAlertModalOpen(false); setIsClientModalOpen(false); setIsClientTransactionModalOpen(false); setIsStaffModalOpen(false); setIsStoreModalOpen(false); setIsSupportModalOpen(false); setIsQuotationModalOpen(false); setIsInvoiceModalOpen(false); setModalSearch(''); }} className="absolute inset-0 bg-black/90 backdrop-blur-md" />
+            <motion.div initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onClick={closeAllModals} className="absolute inset-0 bg-black/90 backdrop-blur-md" />
             <motion.div 
               initial={{ y: 30, opacity: 0, scale: 0.98 }} 
               animate={{ y: 0, opacity: 1, scale: 1 }} 
@@ -5878,7 +7362,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                    isInvoiceModalOpen ? 'NEW INVOICE' :
                    isSupportModalOpen ? 'SUPPORT' : 'ADJUST DEBT'}
                 </h3>
-                <button onClick={() => { setIsProductModalOpen(false); setIsSaleModalOpen(false); setIsExpenseModalOpen(false); setIsRestockModalOpen(false); setIsAlertModalOpen(false); setIsClientModalOpen(false); setIsClientTransactionModalOpen(false); setIsStaffModalOpen(false); setIsStoreModalOpen(false); setIsSupportModalOpen(false); setIsQuotationModalOpen(false); setIsInvoiceModalOpen(false); setModalSearch(''); }} className="text-zinc-500 hover:text-white"><X size={24} /></button>
+                <button type="button" onClick={closeAllModals} className="text-zinc-500 hover:text-white"><X size={24} /></button>
               </div>
               
               <div className="space-y-6 max-h-[60vh] overflow-y-auto pr-2 custom-scrollbar">
@@ -6151,13 +7635,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">ASSIGN LOGIN PASSWORD</label>
-                      <input type="text" placeholder="STAFF PASSWORD" value={staffForm.tempPassword} onChange={e => setStaffForm({ ...staffForm, tempPassword: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none font-mono" />
-                      <p className="text-[8px] text-zinc-600 px-2 uppercase tracking-tight">Set a simple password for the staff to use during identification.</p>
+                      <input type="text" placeholder="STAFF PASSWORD (MIN 6 CHARS)" value={staffForm.tempPassword || ''} onChange={e => setStaffForm({ ...staffForm, tempPassword: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none font-mono" />
+                      <p className="text-[8px] text-zinc-600 px-2 uppercase tracking-tight">Optional temporary login password (min 6 characters) for staff first-time sign-in.</p>
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">USER ROLE</label>
                       <div className="flex bg-rowina-black p-1 rounded-2xl border border-zinc-800">
                         <button 
+                          type="button"
                           onClick={() => setStaffForm({ ...staffForm, role: 'employee' })}
                           className={cn(
                             "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all",
@@ -6167,6 +7652,7 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           STAFF
                         </button>
                         <button 
+                          type="button"
                           onClick={() => setStaffForm({ ...staffForm, role: 'executive' })}
                           className={cn(
                             "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all",
@@ -6179,30 +7665,38 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">ASSIGNED STORES</label>
-                      <div className="grid grid-cols-2 gap-2">
-                        {stores.map(store => (
-                          <button
-                            key={store.id}
-                            onClick={() => {
-                              const current = staffForm.assignedStoreIds || [];
-                              const next = current.includes(store.id) 
-                                ? current.filter(id => id !== store.id)
-                                : [...current, store.id];
-                              setStaffForm({ ...staffForm, assignedStoreIds: next });
-                            }}
-                            className={cn(
-                              "px-4 py-3 rounded-xl text-[8px] font-bold rowina-mono transition-all border",
-                              staffForm.assignedStoreIds?.includes(store.id) 
-                                ? "bg-rowina-blue/10 border-rowina-blue text-rowina-blue" 
-                                : "bg-rowina-black border-zinc-800 text-zinc-500"
-                            )}
-                          >
-                            {store.name.toUpperCase()}
-                          </button>
-                        ))}
-                      </div>
+                      {stores.length === 0 ? (
+                        <p className="text-[9px] rowina-mono text-zinc-500 bg-rowina-black border border-zinc-800 rounded-xl px-4 py-3 uppercase">
+                          No stores available yet — create a store in the Stores tab first.
+                        </p>
+                      ) : (
+                        <div className="grid grid-cols-2 gap-2">
+                          {stores.map(store => (
+                            <button
+                              type="button"
+                              key={store.id}
+                              onClick={() => {
+                                const current = staffForm.assignedStoreIds || [];
+                                const next = current.includes(store.id) 
+                                  ? current.filter(id => id !== store.id)
+                                  : [...current, store.id];
+                                setStaffForm({ ...staffForm, assignedStoreIds: next });
+                              }}
+                              className={cn(
+                                "px-4 py-3 rounded-xl text-[8px] font-bold rowina-mono transition-all border",
+                                staffForm.assignedStoreIds?.includes(store.id) 
+                                  ? "bg-rowina-blue/10 border-rowina-blue text-rowina-blue" 
+                                  : "bg-rowina-black border-zinc-800 text-zinc-500"
+                              )}
+                            >
+                              {store.name.toUpperCase()}
+                            </button>
+                          ))}
+                        </div>
+                      )}
                     </div>
                     <button 
+                      type="button"
                       onClick={handleAddStaff} 
                       disabled={isSubmitting}
                       className={cn(
@@ -6512,10 +8006,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       <p className="text-[8px] rowina-mono text-zinc-500 ml-2 font-bold">SYSTEM WILL TRIGGER AUDIBLE ALERTS AND INSIGHTS WHEN PRODUCT FALLS BELOW THIS LEVEL</p>
                     </div>
                     <button 
+                      type="button"
                       onClick={handleAddProduct} 
                       disabled={isSubmitting}
                       className={cn(
-                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all",
+                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all cursor-pointer",
                         isSubmitting ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" : "rowina-pill-active"
                       )}
                     >
@@ -6527,7 +8022,20 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 {isSaleModalOpen && (
                   <>
                     <div className="space-y-2">
-                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">TARGET STOCK</label>
+                      <div className="flex items-center justify-between px-2">
+                        <label className="text-[10px] rowina-mono text-zinc-500">TARGET STOCK</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAllModals();
+                            setQrScannerMode('sale');
+                            setIsQrScannerOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 text-[9px] rowina-mono font-bold text-rowina-blue hover:underline cursor-pointer"
+                        >
+                          <QrCode size={12} /> SCAN QR LABEL
+                        </button>
+                      </div>
                       <div className="relative">
                         <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={14} />
                         <input 
@@ -6543,10 +8051,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           .filter(p => p.name.toLowerCase().includes(modalSearch.toLowerCase()))
                           .map(p => (
                             <button
+                              type="button"
                               key={p.id}
                               onClick={() => setSaleForm({ ...saleForm, productId: p.id })}
                               className={cn(
-                                "w-full text-left px-4 py-3 rounded-xl text-xs rowina-mono transition-all border",
+                                "w-full text-left px-4 py-3 rounded-xl text-xs rowina-mono transition-all border cursor-pointer",
                                 saleForm.productId === p.id 
                                   ? "bg-rowina-blue/20 border-rowina-blue text-rowina-blue" 
                                   : "bg-rowina-black border-zinc-800 text-zinc-400 hover:border-zinc-600"
@@ -6597,10 +8106,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       <div className="grid grid-cols-3 gap-2">
                         {(['Cash', 'Credit', 'Mobile Money Transfer', 'Cheque', 'Bank'] as PaymentMethod[]).map(method => (
                           <button
+                            type="button"
                             key={method}
                             onClick={() => setSaleForm({ ...saleForm, paymentMethod: method })}
                             className={cn(
-                              "py-2 px-1 rounded-xl text-[8px] rowina-mono border transition-all",
+                              "py-2 px-1 rounded-xl text-[8px] rowina-mono border transition-all cursor-pointer",
                               saleForm.paymentMethod === method
                                 ? "bg-rowina-blue/20 border-rowina-blue text-rowina-blue"
                                 : "bg-rowina-black border-zinc-800 text-zinc-500 hover:border-zinc-700"
@@ -6612,10 +8122,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       </div>
                     </div>
                     <button 
+                      type="button"
                       onClick={handleAddSale} 
                       disabled={isSubmitting}
                       className={cn(
-                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all",
+                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all cursor-pointer",
                         isSubmitting ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" : "rowina-pill-active"
                       )}
                     >
@@ -6627,7 +8138,20 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                 {isRestockModalOpen && (
                   <>
                     <div className="space-y-2">
-                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">TARGET STOCK</label>
+                      <div className="flex items-center justify-between px-2">
+                        <label className="text-[10px] rowina-mono text-zinc-500">TARGET STOCK</label>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            closeAllModals();
+                            setQrScannerMode('restock');
+                            setIsQrScannerOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 text-[9px] rowina-mono font-bold text-emerald-500 hover:underline cursor-pointer"
+                        >
+                          <QrCode size={12} /> SCAN QR LABEL
+                        </button>
+                      </div>
                       <div className="relative">
                         <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={14} />
                         <input 
@@ -6643,10 +8167,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                           .filter(p => p.name.toLowerCase().includes(modalSearch.toLowerCase()))
                           .map(p => (
                             <button
+                              type="button"
                               key={p.id}
                               onClick={() => setRestockForm({ ...restockForm, productId: p.id, unitCost: p.buyingPrice })}
                               className={cn(
-                                "w-full text-left px-4 py-3 rounded-xl text-xs rowina-mono transition-all border",
+                                "w-full text-left px-4 py-3 rounded-xl text-xs rowina-mono transition-all border cursor-pointer",
                                 restockForm.productId === p.id 
                                   ? "bg-emerald-500/20 border-emerald-500 text-emerald-500" 
                                   : "bg-rowina-black border-zinc-800 text-zinc-400 hover:border-zinc-600"
@@ -6690,10 +8215,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       </div>
                     </div>
                     <button 
+                      type="button"
                       onClick={handleAddRestock} 
                       disabled={isSubmitting}
                       className={cn(
-                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all",
+                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all cursor-pointer",
                         isSubmitting ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" : "bg-emerald-500 text-black hover:bg-emerald-400"
                       )}
                     >
@@ -6734,10 +8260,11 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
                       />
                     </div>
                     <button 
+                      type="button"
                       onClick={handleAddExpense} 
                       disabled={isSubmitting}
                       className={cn(
-                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all",
+                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest transition-all cursor-pointer",
                         isSubmitting ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" : "rowina-pill-active"
                       )}
                     >
@@ -6802,6 +8329,14 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
         f={f}
         isSubmitting={isSubmitting}
         onImport={handleImportCsvStock}
+      />
+
+      <QrScannerModal
+        isOpen={isQrScannerOpen}
+        initialMode={qrScannerMode}
+        products={products}
+        onClose={() => setIsQrScannerOpen(false)}
+        onProductMatched={handleQrProductMatched}
       />
 
       {/* Confirmation Modal */}

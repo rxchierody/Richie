@@ -62,6 +62,15 @@ export interface DailyData {
   expenses: number;
 }
 
+export interface DailySalesGoal {
+  id: string;
+  userId: string;
+  storeId: string;
+  date: string;
+  targetAmount: number;
+  updatedAt: string;
+}
+
 export type AlertType = 'LOW_STOCK' | 'SALES_TARGET' | 'PROFIT_MARGIN' | 'SALES_VELOCITY';
 export type UserRole = 'executive' | 'employee';
 

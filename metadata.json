@@ -1,5 +1,6 @@
 {
   "name": "Rowina finance",
   "description": "A high-performance financial tracking and sales management application for Rowina businesses.",
-  "requestFramePermissions": []
+  "requestFramePermissions": ["camera"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

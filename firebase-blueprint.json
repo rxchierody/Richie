@@ -143,7 +143,17 @@
         "email": { "type": "string" },
         "role": { "type": "string", "enum": ["executive", "employee"] },
         "displayName": { "type": "string" },
-        "assignedStoreIds": { "type": "array", "items": { "type": "string" } }
+        "assignedStoreIds": { "type": "array", "items": { "type": "string" } },
+        "ownerId": { "type": "string" },
+        "phone": { "type": "string" },
+        "tempPassword": { "type": "string" },
+        "notificationsEnabled": { "type": "boolean" },
+        "externalNotificationsEnabled": { "type": "boolean" },
+        "lowStockSoundEnabled": { "type": "boolean" },
+        "otpSecret": { "type": "string" },
+        "otpEnabled": { "type": "boolean" },
+        "plan": { "type": "string" },
+        "hasSubscribed": { "type": "boolean" }
       },
       "required": ["email", "role"]
     },
@@ -192,6 +202,19 @@
         "executivePassword": { "type": "string" }
       },
       "required": ["executivePassword"]
+    },
+    "DailySalesGoal": {
+      "title": "DailySalesGoal",
+      "description": "Saved daily sales goals mapped to calendar dates",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "storeId": { "type": "string" },
+        "date": { "type": "string", "format": "date" },
+        "targetAmount": { "type": "number" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "storeId", "date", "targetAmount", "updatedAt"]
     }
   },
   "firestore": {
@@ -246,6 +269,10 @@
     "/settings/global": {
       "schema": "SystemSettings",
       "description": "Global settings document"
+    },
+    "/dailySalesGoals/{goalId}": {
+      "schema": "DailySalesGoal",
+      "description": "Saved daily sales targets per calendar date and store"
     }
   }
 }

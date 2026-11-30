@@ -107,40 +107,67 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function hasUserDoc() {
+      return exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function userData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
     function getAccountOwnerId() {
-      return exists(/databases/$(database)/documents/users/$(request.auth.uid))
-        ? get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('ownerId', request.auth.uid)
+      return (hasUserDoc() && userData().get('ownerId', '') != '' && userData().get('ownerId', null) != null)
+        ? userData().ownerId
         : request.auth.uid;
     }
 
-    function isAccountMember(docUserId, docStoreId) {
-      return isAuthenticated() && 
-             getAccountOwnerId() == docUserId &&
-             (isAdmin() || 
-              (isEmployee() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && (docStoreId == null || get(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('assignedStoreIds', []).hasAny([docStoreId])))
-             );
-    }
-
-    function canCreateData(data) {
-      return isAccountMember(data.userId, data.get('storeId', null));
-    }
-
-    function canReadData(data) {
-      return isAccountMember(data.userId, data.get('storeId', null));
+    function isValidAccountUserId(uid) {
+      return uid is string && uid.size() > 0 && (uid == request.auth.uid || uid == getAccountOwnerId());
     }
 
     function isAdmin() {
-      return isAuthenticated() && 
-        ((exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'executive') ||
+      return isAuthenticated() &&
+        ((hasUserDoc() && userData().role == 'executive') ||
          (request.auth.token.email != null && (request.auth.token.email == "richielwondo434@gmail.com" || request.auth.token.email.lower() == "richielwondo434@gmail.com")));
     }
 
     function isEmployee() {
-      return isAuthenticated() && 
-        (isAdmin() || 
-         (exists(/databases/$(database)/documents/users/$(request.auth.uid)) && 
-          get(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == 'employee'));
+      return isAuthenticated() &&
+        (isAdmin() ||
+         (hasUserDoc() && userData().role == 'employee'));
+    }
+
+    function isAccountMember(docUserId, docStoreId) {
+      return isAuthenticated() && (
+        docUserId == request.auth.uid ||
+        (
+          getAccountOwnerId() == docUserId &&
+          (isAdmin() ||
+           (hasUserDoc() && userData().role == 'employee' && (docStoreId == null || userData().get('assignedStoreIds', []).hasAny([docStoreId]))))
+        )
+      );
+    }
+
+    function canCreateData(data) {
+      return isAuthenticated() && (
+        data.userId == request.auth.uid ||
+        isAccountMember(data.userId, data.get('storeId', null))
+      );
+    }
+
+    function canReadData(data) {
+      return isAuthenticated() && (
+        data.userId == request.auth.uid ||
+        isAccountMember(data.userId, data.get('storeId', null))
+      );
+    }
+
+    function canListStoreScoped(data) {
+      return isAuthenticated() && (
+        data.userId == request.auth.uid ||
+        (isAdmin() && data.userId == getAccountOwnerId()) ||
+        (data.userId == getAccountOwnerId() && hasUserDoc() && userData().role == 'employee' && data.storeId in userData().get('assignedStoreIds', []))
+      );
     }
 
     function isValidEmail(email) {
@@ -163,6 +190,10 @@ service cloud.firestore {
       return !('userId' in request.resource.data) || request.resource.data.userId == resource.data.userId;
     }
 
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
     // ===============================================================
     // Domain Validators
     // ===============================================================
@@ -170,24 +201,25 @@ service cloud.firestore {
     function isValidStore(data) {
       return hasOnlyAllowedFields(['userId', 'name', 'location', 'createdAt']) &&
         hasRequiredFields(['userId', 'name', 'createdAt']) &&
-        (data.userId == getAccountOwnerId() || data.userId == request.auth.uid) &&
+        (data.userId == request.auth.uid || data.userId == getAccountOwnerId()) &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
         (!('location' in data) || (data.location is string && data.location.size() <= 200)) &&
         isValidDateString(data.createdAt);
     }
 
     function isValidUser(data) {
-      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed']) &&
+      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'lowStockSoundEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed']) &&
         hasRequiredFields(['email', 'role']) &&
         data.email is string && isValidEmail(data.email) && data.email.size() <= 100 &&
         data.role in ['executive', 'employee'] &&
         (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100)) &&
-        (!('assignedStoreIds' in data) || (data.assignedStoreIds is list)) &&
+        (!('assignedStoreIds' in data) || (data.assignedStoreIds is list && data.assignedStoreIds.size() <= 100)) &&
         (!('ownerId' in data) || (data.ownerId is string)) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
         (!('tempPassword' in data) || (data.tempPassword == null || (data.tempPassword is string && data.tempPassword.size() <= 100))) &&
         (!('notificationsEnabled' in data) || (data.notificationsEnabled is bool)) &&
         (!('externalNotificationsEnabled' in data) || (data.externalNotificationsEnabled is bool)) &&
+        (!('lowStockSoundEnabled' in data) || (data.lowStockSoundEnabled is bool)) &&
         (!('otpSecret' in data) || (data.otpSecret == null || data.otpSecret is string)) &&
         (!('otpEnabled' in data) || (data.otpEnabled is bool)) &&
         (!('plan' in data) || (data.plan is string)) &&
@@ -197,12 +229,12 @@ service cloud.firestore {
     function isValidProduct(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'name', 'category', 'unit', 'stockQuantity', 'buyingPrice', 'sellingPrice', 'lowStockThreshold']) &&
         hasRequiredFields(['userId', 'storeId', 'name', 'stockQuantity', 'buyingPrice', 'sellingPrice']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
-        (!('category' in data) || (data.category is string && data.category.size() <= 50)) &&
-        (!('unit' in data) || (data.unit is string && data.unit.size() <= 20)) &&
-        (!('lowStockThreshold' in data) || (data.lowStockThreshold is number)) &&
+        (!('category' in data) || data.category == null || (data.category is string && data.category.size() <= 50)) &&
+        (!('unit' in data) || data.unit == null || (data.unit is string && data.unit.size() <= 20)) &&
+        (!('lowStockThreshold' in data) || data.lowStockThreshold == null || data.lowStockThreshold is number) &&
         data.stockQuantity is number &&
         data.buyingPrice is number &&
         data.sellingPrice is number;
@@ -211,22 +243,22 @@ service cloud.firestore {
     function isValidSale(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'sellingPrice', 'buyingPrice', 'discount', 'paymentMethod']) &&
         hasRequiredFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'sellingPrice', 'buyingPrice', 'paymentMethod']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         isValidDateString(data.date) &&
-        data.productId is string &&
+        data.productId is string && data.productId.size() > 0 &&
         data.quantity is number && data.quantity > 0 &&
         data.sellingPrice is number &&
         data.buyingPrice is number &&
-        data.discount is number &&
+        (!('discount' in data) || data.discount is number) &&
         data.paymentMethod is string && data.paymentMethod.size() <= 50;
     }
 
     function isValidExpense(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'description', 'category', 'amount']) &&
         hasRequiredFields(['userId', 'storeId', 'date', 'description', 'category', 'amount']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         isValidDateString(data.date) &&
         data.description is string && data.description.size() > 0 && data.description.size() <= 200 &&
         (!('category' in data) || (data.category is string && data.category.size() <= 50)) &&
@@ -236,10 +268,10 @@ service cloud.firestore {
     function isValidRestock(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'unitCost']) &&
         hasRequiredFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'unitCost']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         isValidDateString(data.date) &&
-        data.productId is string &&
+        data.productId is string && data.productId.size() > 0 &&
         data.quantity is number && data.quantity > 0 &&
         data.unitCost is number;
     }
@@ -247,8 +279,8 @@ service cloud.firestore {
     function isValidClient(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'name', 'phone', 'email', 'address', 'totalDebt', 'createdAt']) &&
         hasRequiredFields(['userId', 'storeId', 'name', 'phone', 'totalDebt', 'createdAt']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
         data.phone is string && data.phone.size() <= 20 &&
         (!('address' in data) || (data.address is string && data.address.size() <= 200)) &&
@@ -260,9 +292,9 @@ service cloud.firestore {
     function isValidClientTransaction(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'clientId', 'date', 'type', 'amount', 'description', 'productId', 'quantity']) &&
         hasRequiredFields(['userId', 'storeId', 'clientId', 'date', 'type', 'amount', 'description']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
-        data.clientId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
+        data.clientId is string && data.clientId.size() > 0 &&
         isValidDateString(data.date) &&
         data.type in ['CREDIT', 'PAYMENT'] &&
         data.amount is number &&
@@ -272,8 +304,8 @@ service cloud.firestore {
     function isValidAlertRule(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'name', 'type', 'targetId', 'threshold', 'isActive', 'createdAt']) &&
         hasRequiredFields(['userId', 'storeId', 'name', 'type', 'threshold', 'isActive', 'createdAt']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         data.name is string && data.name.size() > 0 && data.name.size() <= 100 &&
         data.type is string && data.type.size() <= 50 &&
         data.threshold is number &&
@@ -284,8 +316,8 @@ service cloud.firestore {
     function isValidTriggeredAlert(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'ruleId', 'message', 'timestamp', 'isRead']) &&
         hasRequiredFields(['userId', 'storeId', 'ruleId', 'message', 'timestamp', 'isRead']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         data.ruleId is string &&
         data.message is string && data.message.size() <= 500 &&
         isValidDateString(data.timestamp) &&
@@ -295,8 +327,8 @@ service cloud.firestore {
     function isValidQuotation(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'clientId', 'clientName', 'date', 'expiryDate', 'items', 'totalAmount', 'notes', 'status']) &&
         hasRequiredFields(['userId', 'storeId', 'clientName', 'date', 'items', 'totalAmount', 'status']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         isValidDateString(data.date) &&
         data.items is list &&
         data.totalAmount is number &&
@@ -306,8 +338,8 @@ service cloud.firestore {
     function isValidInvoice(data) {
       return hasOnlyAllowedFields(['userId', 'storeId', 'clientId', 'clientName', 'date', 'dueDate', 'items', 'totalAmount', 'paidAmount', 'status', 'notes']) &&
         hasRequiredFields(['userId', 'storeId', 'clientName', 'date', 'items', 'totalAmount', 'paidAmount', 'status']) &&
-        data.userId == getAccountOwnerId() &&
-        data.storeId is string &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 &&
         isValidDateString(data.date) &&
         data.items is list &&
         data.totalAmount is number &&
@@ -321,31 +353,63 @@ service cloud.firestore {
         data.executivePassword is string && data.executivePassword.size() >= 4 && data.executivePassword.size() <= 100;
     }
 
+    function isValidDailySalesGoal(data) {
+      return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'targetAmount', 'updatedAt']) &&
+        hasRequiredFields(['userId', 'storeId', 'date', 'targetAmount', 'updatedAt']) &&
+        isValidAccountUserId(data.userId) &&
+        data.storeId is string && data.storeId.size() > 0 && data.storeId.size() <= 128 &&
+        isValidDateString(data.date) &&
+        data.targetAmount is number && data.targetAmount >= 0 && data.targetAmount <= 1000000000000 &&
+        isValidDateString(data.updatedAt);
+    }
+
     // ===============================================================
     // Match Rules
     // ===============================================================
 
     match /stores/{storeId} {
-      allow read: if isAccountMember(resource.data.userId, storeId);
-      allow create: if isAuthenticated() && isValidStore(request.resource.data);
-      allow update: if isAccountMember(resource.data.userId, storeId) && isValidStore(request.resource.data) && userIdUnchanged();
-      allow delete: if isAdmin() && isAccountMember(resource.data.userId, storeId);
+      allow get: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        isAccountMember(resource.data.userId, storeId)
+      );
+      allow list: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        (isAdmin() && resource.data.userId == getAccountOwnerId())
+      );
+      allow create: if isAuthenticated() && isValidStore(request.resource.data) && (!exists(/databases/$(database)/documents/users/$(request.auth.uid)) || isAdmin());
+      allow update: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        (isAdmin() && resource.data.userId == getAccountOwnerId())
+      ) && isValidStore(request.resource.data) && userIdUnchanged();
+      allow delete: if isAuthenticated() && (
+        resource.data.userId == request.auth.uid ||
+        (isAdmin() && resource.data.userId == getAccountOwnerId())
+      );
     }
 
     match /users/{userId} {
       allow get: if true;
-      allow list: if isAuthenticated() && isAdmin();
+      allow list: if isAuthenticated() && (
+        resource.data.ownerId == request.auth.uid ||
+        (isAdmin() && resource.data.ownerId == getAccountOwnerId())
+      );
       allow create: if isAuthenticated() && (
         request.auth.uid == userId || 
         (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
-        isAdmin()
+        request.resource.data.get('ownerId', '') == request.auth.uid ||
+        (isAdmin() && request.resource.data.get('ownerId', '') == getAccountOwnerId())
       ) && isValidUser(request.resource.data);
       allow update: if isAuthenticated() && (
         request.auth.uid == userId || 
         (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
-        isAdmin()
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        (isAdmin() && (userId == request.auth.uid || resource.data.get('ownerId', '') == getAccountOwnerId()))
       ) && isValidUser(request.resource.data);
-      allow delete: if isAdmin() || (isAuthenticated() && request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower()));
+      allow delete: if isAuthenticated() && (
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        (isAdmin() && resource.data.get('ownerId', '') == getAccountOwnerId()) ||
+        (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower()))
+      );
     }
 
     match /usernames/{username} {
@@ -355,35 +419,40 @@ service cloud.firestore {
     }
 
     match /products/{productId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidProduct(request.resource.data);
       allow update: if canReadData(resource.data) && isValidProduct(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
 
     match /sales/{saleId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidSale(request.resource.data);
       allow update: if canReadData(resource.data) && isValidSale(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
 
     match /expenses/{expenseId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidExpense(request.resource.data);
       allow update: if canReadData(resource.data) && isValidExpense(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
 
     match /restocks/{restockId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidRestock(request.resource.data);
       allow update: if canReadData(resource.data) && isValidRestock(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
 
     match /clients/{clientId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidClient(request.resource.data);
       allow update: if canReadData(resource.data) && isValidClient(request.resource.data) &&
                       request.resource.data.createdAt == resource.data.createdAt && userIdUnchanged();
@@ -391,7 +460,8 @@ service cloud.firestore {
     }
 
     match /clientTransactions/{transactionId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidClientTransaction(request.resource.data);
       allow update: if canReadData(resource.data) && isValidClientTransaction(request.resource.data) &&
                       request.resource.data.clientId == resource.data.clientId && userIdUnchanged();
@@ -399,14 +469,16 @@ service cloud.firestore {
     }
 
     match /alertRules/{ruleId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidAlertRule(request.resource.data);
       allow update: if canReadData(resource.data) && isValidAlertRule(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
 
     match /triggeredAlerts/{alertId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidTriggeredAlert(request.resource.data);
       allow update: if canReadData(resource.data) && isValidTriggeredAlert(request.resource.data) &&
                       request.resource.data.ruleId == resource.data.ruleId &&
@@ -415,14 +487,16 @@ service cloud.firestore {
     }
     
     match /quotations/{quotationId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidQuotation(request.resource.data);
       allow update: if canReadData(resource.data) && isValidQuotation(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
     }
     
     match /invoices/{invoiceId} {
-      allow read: if canReadData(resource.data);
+      allow get: if canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
       allow create: if canCreateData(request.resource.data) && isValidInvoice(request.resource.data);
       allow update: if canReadData(resource.data) && isValidInvoice(request.resource.data) && userIdUnchanged();
       allow delete: if canReadData(resource.data);
@@ -435,6 +509,14 @@ service cloud.firestore {
     match /settings/global {
       allow read: if isAuthenticated();
       allow create, update: if isAdmin() && isValidSettings(request.resource.data);
+    }
+
+    match /dailySalesGoals/{goalId} {
+      allow get: if isValidId(goalId) && canReadData(resource.data);
+      allow list: if canListStoreScoped(resource.data);
+      allow create: if isValidId(goalId) && canCreateData(request.resource.data) && isValidDailySalesGoal(request.resource.data);
+      allow update: if isValidId(goalId) && canReadData(resource.data) && isValidDailySalesGoal(request.resource.data) && userIdUnchanged();
+      allow delete: if isValidId(goalId) && canReadData(resource.data);
     }
 
     // Default deny
