@@ -208,7 +208,7 @@ service cloud.firestore {
     }
 
     function isValidUser(data) {
-      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'lowStockSoundEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed']) &&
+      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'lowStockSoundEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed', 'tutorialCompleted']) &&
         hasRequiredFields(['email', 'role']) &&
         data.email is string && isValidEmail(data.email) && data.email.size() <= 100 &&
         data.role in ['executive', 'employee'] &&
@@ -216,14 +216,15 @@ service cloud.firestore {
         (!('assignedStoreIds' in data) || (data.assignedStoreIds is list && data.assignedStoreIds.size() <= 100)) &&
         (!('ownerId' in data) || (data.ownerId is string)) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
-        (!('tempPassword' in data) || (data.tempPassword == null || (data.tempPassword is string && data.tempPassword.size() <= 100))) &&
+        (!('tempPassword' in data) || data.tempPassword == null || (resource != null && 'tempPassword' in resource.data && data.tempPassword == resource.data.tempPassword)) &&
         (!('notificationsEnabled' in data) || (data.notificationsEnabled is bool)) &&
         (!('externalNotificationsEnabled' in data) || (data.externalNotificationsEnabled is bool)) &&
         (!('lowStockSoundEnabled' in data) || (data.lowStockSoundEnabled is bool)) &&
         (!('otpSecret' in data) || (data.otpSecret == null || data.otpSecret is string)) &&
         (!('otpEnabled' in data) || (data.otpEnabled is bool)) &&
         (!('plan' in data) || (data.plan is string)) &&
-        (!('hasSubscribed' in data) || (data.hasSubscribed is bool));
+        (!('hasSubscribed' in data) || (data.hasSubscribed is bool)) &&
+        (!('tutorialCompleted' in data) || (data.tutorialCompleted is bool));
     }
 
     function isValidProduct(data) {
@@ -241,17 +242,21 @@ service cloud.firestore {
     }
 
     function isValidSale(data) {
-      return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'sellingPrice', 'buyingPrice', 'discount', 'paymentMethod']) &&
+      return hasOnlyAllowedFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'sellingPrice', 'buyingPrice', 'discount', 'paymentMethod', 'customerId', 'customerName', 'customerPhone', 'receiptNumber']) &&
         hasRequiredFields(['userId', 'storeId', 'date', 'productId', 'quantity', 'sellingPrice', 'buyingPrice', 'paymentMethod']) &&
         isValidAccountUserId(data.userId) &&
-        data.storeId is string && data.storeId.size() > 0 &&
+        data.storeId is string && data.storeId.size() > 0 && data.storeId.size() <= 128 &&
         isValidDateString(data.date) &&
-        data.productId is string && data.productId.size() > 0 &&
+        data.productId is string && data.productId.size() > 0 && data.productId.size() <= 128 &&
         data.quantity is number && data.quantity > 0 &&
         data.sellingPrice is number &&
         data.buyingPrice is number &&
         (!('discount' in data) || data.discount is number) &&
-        data.paymentMethod is string && data.paymentMethod.size() <= 50;
+        data.paymentMethod is string && data.paymentMethod.size() <= 50 &&
+        (!('customerId' in data) || (data.customerId is string && data.customerId.size() <= 64)) &&
+        (!('customerName' in data) || (data.customerName is string && data.customerName.size() <= 120)) &&
+        (!('customerPhone' in data) || (data.customerPhone is string && data.customerPhone.size() <= 32)) &&
+        (!('receiptNumber' in data) || (data.receiptNumber is string && data.receiptNumber.size() <= 64));
     }
 
     function isValidExpense(data) {
@@ -388,23 +393,57 @@ service cloud.firestore {
     }
 
     match /users/{userId} {
-      allow get: if true;
+      allow get: if isAuthenticated() && (
+        request.auth.uid == userId ||
+        (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
+        resource.data.get('ownerId', '') == request.auth.uid ||
+        (isAdmin() && resource.data.get('ownerId', '') == getAccountOwnerId())
+      );
       allow list: if isAuthenticated() && (
         resource.data.ownerId == request.auth.uid ||
         (isAdmin() && resource.data.ownerId == getAccountOwnerId())
       );
-      allow create: if isAuthenticated() && (
-        request.auth.uid == userId || 
-        (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
-        request.resource.data.get('ownerId', '') == request.auth.uid ||
-        (isAdmin() && request.resource.data.get('ownerId', '') == getAccountOwnerId())
-      ) && isValidUser(request.resource.data);
-      allow update: if isAuthenticated() && (
-        request.auth.uid == userId || 
-        (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
-        resource.data.get('ownerId', '') == request.auth.uid ||
-        (isAdmin() && (userId == request.auth.uid || resource.data.get('ownerId', '') == getAccountOwnerId()))
-      ) && isValidUser(request.resource.data);
+      allow create: if isAuthenticated() &&
+        !('tempPassword' in request.resource.data) &&
+        isValidUser(request.resource.data) && (
+          (
+            request.auth.uid == userId && (
+              (
+                request.auth.token.email != null &&
+                exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
+                request.resource.data.role == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.role &&
+                request.resource.data.get('ownerId', '') == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('ownerId', '')
+              ) ||
+              (
+                (request.auth.token.email == null || !exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower()))) &&
+                request.resource.data.role == 'executive' &&
+                request.resource.data.get('ownerId', '') == request.auth.uid
+              )
+            )
+          ) ||
+          (isAdmin() && request.resource.data.get('ownerId', '') == getAccountOwnerId())
+        );
+      allow update: if isAuthenticated() &&
+        isValidUser(request.resource.data) &&
+        (!('tempPassword' in request.resource.data) || request.resource.data.tempPassword == null || ('tempPassword' in resource.data && request.resource.data.tempPassword == resource.data.tempPassword)) &&
+        (
+          (
+            request.auth.uid == userId &&
+            (
+              isAdmin() ||
+              (
+                request.resource.data.role == resource.data.role &&
+                request.resource.data.get('ownerId', '') == resource.data.get('ownerId', '') &&
+                request.resource.data.get('assignedStoreIds', []) == resource.data.get('assignedStoreIds', [])
+              )
+            )
+          ) ||
+          (
+            isAdmin() &&
+            (userId == request.auth.uid || resource.data.get('ownerId', '') == getAccountOwnerId()) &&
+            request.resource.data.get('ownerId', '') == resource.data.get('ownerId', '')
+          )
+        );
       allow delete: if isAuthenticated() && (
         resource.data.get('ownerId', '') == request.auth.uid ||
         (isAdmin() && resource.data.get('ownerId', '') == getAccountOwnerId()) ||
@@ -413,9 +452,10 @@ service cloud.firestore {
     }
 
     match /usernames/{username} {
-      allow read: if true;
-      allow create, update: if true;
-      allow delete: if isAuthenticated();
+      allow read: if isAuthenticated();
+      allow create: if isAuthenticated() && request.resource.data.uid == request.auth.uid;
+      allow update: if isAuthenticated() && resource.data.uid == request.auth.uid && request.resource.data.uid == request.auth.uid;
+      allow delete: if isAuthenticated() && resource.data.uid == request.auth.uid;
     }
 
     match /products/{productId} {
@@ -503,11 +543,11 @@ service cloud.firestore {
     }
 
     match /test/{docId} {
-      allow read: if true;
+      allow read: if docId == 'connection';
     }
 
     match /settings/global {
-      allow read: if isAuthenticated();
+      allow read: if isAdmin();
       allow create, update: if isAdmin() && isValidSettings(request.resource.data);
     }
 

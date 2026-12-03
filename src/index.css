@@ -101,8 +101,22 @@ html.light .bg-rowina-gray\/60 .bg-rowina-black {
 }
 
 html.light .bg-zinc-950,
-html.light .bg-zinc-950\/90 {
+html.light .bg-zinc-950\/90,
+html.light .bg-\[\#121212\] {
   background-color: #ffffff;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+}
+
+html.light .bg-\[\#121212\] .text-\[\#FFD2D7\] {
+  color: #be185d;
+}
+
+html.light .bg-\[\#121212\] .w-1\.5.bg-\[\#FFD2D7\] {
+  background-color: #be185d;
+}
+
+html.light .bg-zinc-300 {
+  background-color: #000000;
 }
 
 html.light .bg-zinc-900,
@@ -132,6 +146,10 @@ html.light .border-zinc-700\/50 {
   border-color: #e2e8f0;
 }
 
+html.light .hover\:border-zinc-700:hover {
+  border-color: #cbd5e1;
+}
+
 html.light .divide-zinc-900 > :not(:last-child) {
   border-color: #e2e8f0;
 }
@@ -142,26 +160,29 @@ html.light .text-white {
 
 html.light .text-zinc-100,
 html.light .text-zinc-200 {
-  color: #1e293b;
+  color: #0f172a;
 }
 
-html.light .text-zinc-300 {
-  color: #334155;
-}
-
-html.light .text-zinc-400 {
-  color: #475569;
-}
-
+html.light .text-zinc-300,
+html.light .text-zinc-400,
 html.light .text-zinc-500,
 html.light .text-zinc-600,
-html.light .text-zinc-700 {
-  color: #64748b;
+html.light .text-zinc-700,
+html.light .text-zinc-800 {
+  color: #000000;
+  font-weight: 700;
+}
+
+html.light .recharts-cartesian-axis-tick-value {
+  fill: #000000 !important;
+  font-weight: 700;
 }
 
 html.light .placeholder\:text-zinc-800::placeholder,
-html.light .placeholder\:text-zinc-700::placeholder {
-  color: #94a3b8;
+html.light .placeholder\:text-zinc-700::placeholder,
+html.light .placeholder\:text-zinc-600::placeholder {
+  color: #475569;
+  font-weight: 600;
 }
 
 html.light .text-emerald-400,
@@ -177,8 +198,23 @@ html.light .text-rose-400 {
   color: #e11d48;
 }
 
-html.light .hover\:text-white:hover {
-  color: #0f172a;
+html.light .hover\:text-white:hover,
+html.light .hover\:text-zinc-300:hover,
+html.light .hover\:text-zinc-400:hover,
+html.light .hover\:text-zinc-500:hover {
+  color: #000000;
+}
+
+html.light .hover\:text-rowina-blue:hover {
+  color: var(--color-rowina-blue);
+}
+
+html.light .hover\:text-rose-500:hover {
+  color: #e11d48;
+}
+
+html.light .hover\:text-emerald-500:hover {
+  color: #059669;
 }
 
 html.light .hover\:bg-zinc-800:hover,
@@ -213,24 +249,48 @@ html.light .bg-rowina-blue.text-black {
 }
 
 @media print {
-  @page {
-    size: A4 portrait;
-    margin: 10mm;
-  }
-
-  html, body {
+  body {
     background: #ffffff !important;
-    color: #050505 !important;
+    color: #111827 !important;
   }
 
-  #root {
-    display: none !important;
+  body * {
+    visibility: hidden !important;
   }
 
-  .rowina-print-sheet {
-    display: block !important;
+  #rowina-receipt-print-sheet,
+  #rowina-receipt-print-sheet * {
+    visibility: visible !important;
+  }
+
+  #rowina-receipt-print-sheet {
+    position: absolute !important;
+    left: 0 !important;
+    top: 0 !important;
     width: 100% !important;
+    max-width: 100% !important;
+    margin: 0 !important;
+    padding: 20px !important;
     background: #ffffff !important;
-    color: #050505 !important;
+    color: #111827 !important;
+    border: 1px solid #d1d5db !important;
+    box-shadow: none !important;
+  }
+
+  #rowina-receipt-print-sheet .text-white,
+  #rowina-receipt-print-sheet .text-zinc-300,
+  #rowina-receipt-print-sheet .text-zinc-400,
+  #rowina-receipt-print-sheet .text-zinc-500 {
+    color: #111827 !important;
+  }
+
+  #rowina-receipt-print-sheet .bg-rowina-black\/40 {
+    background-color: #f9fafb !important;
+  }
+
+  #rowina-receipt-print-sheet .border-zinc-800,
+  #rowina-receipt-print-sheet .border-zinc-800\/80,
+  #rowina-receipt-print-sheet .divide-zinc-800\/60 > :not(:last-child) {
+    border-color: #d1d5db !important;
   }
 }

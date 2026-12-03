@@ -42,7 +42,11 @@
         "sellingPrice": { "type": "number" },
         "buyingPrice": { "type": "number" },
         "discount": { "type": "number" },
-        "paymentMethod": { "type": "string" }
+        "paymentMethod": { "type": "string" },
+        "customerId": { "type": "string", "maxLength": 64 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "receiptNumber": { "type": "string", "maxLength": 64 }
       },
       "required": ["userId", "storeId", "date", "productId", "quantity", "sellingPrice", "buyingPrice", "paymentMethod"]
     },
@@ -146,14 +150,14 @@
         "assignedStoreIds": { "type": "array", "items": { "type": "string" } },
         "ownerId": { "type": "string" },
         "phone": { "type": "string" },
-        "tempPassword": { "type": "string" },
         "notificationsEnabled": { "type": "boolean" },
         "externalNotificationsEnabled": { "type": "boolean" },
         "lowStockSoundEnabled": { "type": "boolean" },
         "otpSecret": { "type": "string" },
         "otpEnabled": { "type": "boolean" },
         "plan": { "type": "string" },
-        "hasSubscribed": { "type": "boolean" }
+        "hasSubscribed": { "type": "boolean" },
+        "tutorialCompleted": { "type": "boolean" }
       },
       "required": ["email", "role"]
     },

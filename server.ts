@@ -4,24 +4,161 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createRequire } from "module";
-const require = createRequire(import.meta.url);
-const { authenticator } = require("otplib");
 import QRCode from "qrcode";
 import crypto from "crypto";
 import rateLimit from "express-rate-limit";
 import { GoogleGenAI } from "@google/genai";
 
+const require = createRequire(import.meta.url);
+const { authenticator } = require("otplib");
+const Database = require("better-sqlite3");
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
-// Read public Firebase web config for token verification
+// Read public Firebase web config for token verification and caller-scoped Firestore checks
 let firebaseWebApiKey = "";
+let firebaseProjectId = "";
+let firebaseDatabaseId = "(default)";
 try {
   const fbConfigRaw = fs.readFileSync(path.join(__dirname, "firebase-applet-config.json"), "utf8");
   const fbConfig = JSON.parse(fbConfigRaw);
   firebaseWebApiKey = typeof fbConfig?.apiKey === "string" ? fbConfig.apiKey : "";
+  firebaseProjectId = typeof fbConfig?.projectId === "string" ? fbConfig.projectId : "";
+  firebaseDatabaseId = typeof fbConfig?.firestoreDatabaseId === "string" && fbConfig.firestoreDatabaseId
+    ? fbConfig.firestoreDatabaseId
+    : "(default)";
 } catch (err) {
   console.warn("Could not read firebase-applet-config.json:", err);
+}
+
+// Initialize server-side SQLite security database
+const dbPath = path.join(__dirname, "rowina_security.db");
+const secDb = new Database(dbPath);
+secDb.pragma("journal_mode = WAL");
+secDb.exec(`
+  CREATE TABLE IF NOT EXISTS app_locks (
+    uid TEXT PRIMARY KEY,
+    lock_type TEXT NOT NULL CHECK (lock_type IN ('pin', 'password')),
+    secret_hash TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS staff_invites (
+    email TEXT PRIMARY KEY,
+    owner_uid TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    role TEXT NOT NULL CHECK (role IN ('executive', 'employee')),
+    assigned_store_ids TEXT NOT NULL DEFAULT '[]',
+    password_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS usernames (
+    username TEXT PRIMARY KEY,
+    uid TEXT NOT NULL,
+    email TEXT NOT NULL,
+    display_name TEXT,
+    updated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS subscriptions (
+    uid TEXT PRIMARY KEY,
+    plan TEXT NOT NULL CHECK (plan IN ('Free', 'Basic', 'Pro')),
+    billing_cycle INTEGER NOT NULL,
+    amount_ugx INTEGER NOT NULL,
+    is_trial INTEGER NOT NULL DEFAULT 0,
+    has_subscribed INTEGER NOT NULL DEFAULT 0,
+    receipt_id TEXT NOT NULL,
+    activated_at TEXT NOT NULL
+  );
+
+  CREATE TABLE IF NOT EXISTS message_logs (
+    id TEXT PRIMARY KEY,
+    sender_uid TEXT NOT NULL,
+    channel TEXT NOT NULL CHECK (channel IN ('whatsapp', 'sms')),
+    recipient TEXT NOT NULL,
+    mode TEXT,
+    provider TEXT NOT NULL,
+    dispatched INTEGER NOT NULL DEFAULT 0,
+    external_id TEXT,
+    created_at TEXT NOT NULL
+  );
+`);
+
+// Security Master Key (never use hardcoded secret literals)
+const configuredKeyMaterial = (process.env.SECURITY_MASTER_KEY || process.env.OTP_ENCRYPTION_KEY || "").trim();
+if (!configuredKeyMaterial) {
+  console.warn("[Security] SECURITY_MASTER_KEY / OTP_ENCRYPTION_KEY not set; using ephemeral session master key.");
+}
+const MASTER_KEY: Buffer = configuredKeyMaterial
+  ? crypto.createHash("sha256").update(configuredKeyMaterial, "utf8").digest()
+  : crypto.randomBytes(32);
+
+function encryptSecret(plaintext: string): string {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv("aes-256-gcm", MASTER_KEY, iv);
+  const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
+  const authTag = cipher.getAuthTag();
+  return `v2:${iv.toString("hex")}:${authTag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+
+function decryptSecret(payload: string): string {
+  if (!payload || typeof payload !== "string") return "";
+  try {
+    if (payload.startsWith("v2:")) {
+      const parts = payload.split(":");
+      if (parts.length !== 4) return "";
+      const iv = Buffer.from(parts[1], "hex");
+      const authTag = Buffer.from(parts[2], "hex");
+      const ciphertext = Buffer.from(parts[3], "hex");
+      const decipher = crypto.createDecipheriv("aes-256-gcm", MASTER_KEY, iv);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return decrypted.toString("utf8");
+    }
+
+    // Legacy AES-256-CBC fallback ONLY when explicit key env var was configured
+    if (configuredKeyMaterial && payload.includes(":")) {
+      const textParts = payload.split(":");
+      const ivHex = textParts.shift();
+      const encryptedHex = textParts.join(":");
+      if (!ivHex || !encryptedHex) return "";
+      const keyBuf = Buffer.byteLength(configuredKeyMaterial) === 32
+        ? Buffer.from(configuredKeyMaterial, "utf8")
+        : MASTER_KEY;
+      const iv = Buffer.from(ivHex, "hex");
+      const encryptedText = Buffer.from(encryptedHex, "hex");
+      const decipher = crypto.createDecipheriv("aes-256-cbc", keyBuf, iv);
+      const decrypted = Buffer.concat([decipher.update(encryptedText), decipher.final()]);
+      return decrypted.toString("utf8");
+    }
+    return "";
+  } catch {
+    return "";
+  }
+}
+
+function hashSecret(secret: string): string {
+  const salt = crypto.randomBytes(16);
+  const derived = crypto.scryptSync(secret, salt, 64);
+  return `${salt.toString("hex")}:${derived.toString("hex")}`;
+}
+
+function verifySecretHash(secret: string, stored: string): boolean {
+  if (!secret || !stored || !stored.includes(":")) return false;
+  try {
+    const [saltHex, hashHex] = stored.split(":");
+    if (!saltHex || !hashHex) return false;
+    const salt = Buffer.from(saltHex, "hex");
+    const expected = Buffer.from(hashHex, "hex");
+    const actual = crypto.scryptSync(secret, salt, expected.length);
+    if (actual.length !== expected.length) return false;
+    return crypto.timingSafeEqual(actual, expected);
+  } catch {
+    return false;
+  }
 }
 
 function getGeminiClient(): GoogleGenAI | null {
@@ -37,7 +174,13 @@ function getGeminiClient(): GoogleGenAI | null {
   });
 }
 
-async function verifyFirebaseBearerToken(authHeader: string | undefined): Promise<{ uid: string; email?: string } | null> {
+interface VerifiedCaller {
+  uid: string;
+  email?: string;
+  idToken: string;
+}
+
+async function verifyFirebaseBearerToken(authHeader: string | undefined): Promise<VerifiedCaller | null> {
   if (!authHeader || !authHeader.startsWith("Bearer ")) return null;
   const idToken = authHeader.slice("Bearer ".length).trim();
   if (!idToken || idToken.length > 4096 || !firebaseWebApiKey) return null;
@@ -55,50 +198,62 @@ async function verifyFirebaseBearerToken(authHeader: string | undefined): Promis
     const data = (await resp.json()) as { users?: Array<{ localId?: string; email?: string }> };
     const matchedUser = data?.users?.[0];
     if (!matchedUser?.localId) return null;
-    return { uid: matchedUser.localId, email: matchedUser.email };
+    return {
+      uid: matchedUser.localId,
+      email: matchedUser.email ? matchedUser.email.toLowerCase() : undefined,
+      idToken,
+    };
   } catch {
     return null;
   }
 }
 
-// Security Configurations
-const ENCRYPTION_KEY = process.env.OTP_ENCRYPTION_KEY || "fallback_32_byte_key_for_demo_!!!!"; // Must be 32 bytes
-const IV_LENGTH = 16;
-
-/**
- * Encrypts a secret key before storage
- */
-function encrypt(text: string) {
-  const iv = crypto.randomBytes(IV_LENGTH);
-  const cipher = crypto.createCipheriv("aes-256-cbc", Buffer.from(ENCRYPTION_KEY), iv);
-  let encrypted = cipher.update(text);
-  encrypted = Buffer.concat([encrypted, cipher.final()]);
-  return iv.toString("hex") + ":" + encrypted.toString("hex");
+function decodeFirestoreValue(val: any): any {
+  if (!val || typeof val !== "object") return undefined;
+  if ("stringValue" in val) return val.stringValue;
+  if ("booleanValue" in val) return Boolean(val.booleanValue);
+  if ("integerValue" in val) return Number(val.integerValue);
+  if ("doubleValue" in val) return Number(val.doubleValue);
+  if ("nullValue" in val) return null;
+  if ("arrayValue" in val) {
+    const values = Array.isArray(val.arrayValue?.values) ? val.arrayValue.values : [];
+    return values.map(decodeFirestoreValue);
+  }
+  if ("mapValue" in val) {
+    const fields = val.mapValue?.fields || {};
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(fields)) {
+      out[k] = decodeFirestoreValue(v);
+    }
+    return out;
+  }
+  return undefined;
 }
 
-/**
- * Decrypts a secret key for verification
- */
-function decrypt(text: string) {
-  if (!text || typeof text !== 'string' || !text.includes(":")) return "";
+async function fetchCallerFirestoreUserDoc(idToken: string, uid: string): Promise<Record<string, any> | null> {
+  if (!firebaseProjectId || !uid || !idToken) return null;
   try {
-    const textParts = text.split(":");
-    const ivHex = textParts.shift();
-    const encryptedHex = textParts.join(":");
-    
-    if (!ivHex || !encryptedHex) return "";
-    
-    const iv = Buffer.from(ivHex, "hex");
-    const encryptedText = Buffer.from(encryptedHex, "hex");
-    const decipher = crypto.createDecipheriv("aes-256-cbc", Buffer.from(ENCRYPTION_KEY), iv);
-    let decrypted = decipher.update(encryptedText);
-    decrypted = Buffer.concat([decrypted, decipher.final()]);
-    return decrypted.toString();
-  } catch (err) {
-    console.error("Decryption Error:", err);
-    return "";
+    const url = `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(firebaseProjectId)}/databases/${encodeURIComponent(firebaseDatabaseId)}/documents/users/${encodeURIComponent(uid)}`;
+    const resp = await fetch(url, {
+      headers: { Authorization: `Bearer ${idToken}` },
+    });
+    if (!resp.ok) return null;
+    const json = (await resp.json()) as { fields?: Record<string, any> };
+    if (!json?.fields) return null;
+    const decoded: Record<string, any> = {};
+    for (const [k, v] of Object.entries(json.fields)) {
+      decoded[k] = decodeFirestoreValue(v);
+    }
+    return decoded;
+  } catch {
+    return null;
   }
 }
+
+const PLAN_PRICES_UGX: Record<"Basic" | "Pro", Record<1 | 3 | 6 | 12, number>> = {
+  Basic: { 1: 16000, 3: 37500, 6: 75000, 12: 150000 },
+  Pro: { 1: 25000, 3: 60000, 6: 115000, 12: 230000 },
+};
 
 async function startServer() {
   const app = express();
@@ -106,16 +261,14 @@ async function startServer() {
 
   app.use(express.json({ limit: "256kb" }));
 
-  // Rate Limiting: 10 attempts per 15 minutes for OTP verification
   const authLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
-    max: 10,
+    max: 15,
     message: { error: "TOO MANY ATTEMPTS. PLEASE TRY AGAIN LATER." },
     standardHeaders: true,
     legacyHeaders: false,
   });
 
-  // Rate Limiting: 30 requests per 15 minutes for AI insights
   const aiLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 30,
@@ -124,26 +277,33 @@ async function startServer() {
     legacyHeaders: false,
   });
 
-  // API Routes
-  
-  // 1. Generate TOTP Secret & QR Code
+  const messageLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    message: { error: "TOO MANY MESSAGE REQUESTS. PLEASE TRY AGAIN SHORTLY." },
+    standardHeaders: true,
+    legacyHeaders: false,
+  });
+
+  // 1. Generate TOTP Secret & QR Code (Authenticated + UID-bound)
   app.post("/api/otp/generate", async (req, res) => {
     try {
-      const { email } = req.body;
-      if (!email) return res.status(400).json({ error: "EMAIL REQUIRED" });
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const labelEmail = (caller.email || String(req.body?.email || "")).trim();
+      if (!labelEmail) return res.status(400).json({ error: "EMAIL REQUIRED" });
 
       const secret = authenticator.generateSecret();
-      const otpauth = authenticator.keyuri(email, "Rowina Finance", secret);
+      const otpauth = authenticator.keyuri(labelEmail, "Rowina Finance", secret);
       const qrCodeUrl = await QRCode.toDataURL(otpauth);
-      
-      // We return the encrypted secret to the client to store in their profile
-      // In a pure backend-auth system, we would store this directly in the DB
-      const encryptedSecret = encrypt(secret);
+      const encryptedSecret = encryptSecret(`${caller.uid}::${secret}`);
 
-      res.json({ 
-        qrCodeUrl, 
+      res.json({
+        qrCodeUrl,
         encryptedSecret,
-        message: "SCAN QR CODE WITH GOOGLE AUTHENTICATOR" 
+        message: "SCAN QR CODE WITH GOOGLE AUTHENTICATOR",
       });
     } catch (error) {
       console.error("OTP Generate Error:", error);
@@ -151,19 +311,37 @@ async function startServer() {
     }
   });
 
-  // 2. Verify OTP (Setup or Login)
+  // 2. Verify OTP (Authenticated + Rate Limited)
   app.post("/api/otp/verify", authLimiter, async (req, res) => {
     try {
-      const { token, encryptedSecret } = req.body;
-      if (!token || !encryptedSecret) return res.status(400).json({ error: "TOKEN AND SECRET REQUIRED" });
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const token = String(req.body?.token || "").trim();
+      const encryptedSecret = String(req.body?.encryptedSecret || "").trim();
+      if (!token || !encryptedSecret) {
+        return res.status(400).json({ error: "TOKEN AND SECRET REQUIRED" });
+      }
 
-      const secret = decrypt(encryptedSecret);
+      const decrypted = decryptSecret(encryptedSecret);
+      if (!decrypted) {
+        return res.status(401).json({ success: false, error: "INVALID OR EXPIRED OTP SECRET" });
+      }
+
+      let secret = decrypted;
+      if (decrypted.includes("::")) {
+        const [boundUid, rawSecret] = decrypted.split("::", 2);
+        if (boundUid !== caller.uid || !rawSecret) {
+          return res.status(403).json({ success: false, error: "OTP SECRET OWNERSHIP MISMATCH" });
+        }
+        secret = rawSecret;
+      }
+
       const isValid = authenticator.check(token, secret);
-
       if (isValid) {
         res.json({ success: true, message: "OTP VERIFIED SUCCESSFULLY" });
       } else {
-        console.warn(`Suspicious login attempt: Invalid OTP token for secret.`);
         res.status(401).json({ success: false, error: "INVALID OTP CODE" });
       }
     } catch (error) {
@@ -172,7 +350,451 @@ async function startServer() {
     }
   });
 
-  // 3. Server-side Gemini AI Stock Insights
+  // 3. App Lock Backend Storage & Verification
+  app.get("/api/security/lock", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const row = secDb
+        .prepare("SELECT lock_type FROM app_locks WHERE uid = ?")
+        .get(caller.uid) as { lock_type: "pin" | "password" } | undefined;
+
+      if (!row) {
+        return res.json({ configured: false, type: null, sealedToken: null });
+      }
+
+      const sealedToken = encryptSecret(JSON.stringify({ uid: caller.uid, type: row.lock_type, ts: Date.now() }));
+      return res.json({ configured: true, type: row.lock_type, sealedToken });
+    } catch (error) {
+      console.error("Lock Status Error:", error);
+      res.status(500).json({ error: "FAILED TO FETCH LOCK STATUS" });
+    }
+  });
+
+  app.post("/api/security/lock/set", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const lockType = req.body?.type;
+      const value = typeof req.body?.value === "string" ? req.body.value.trim() : "";
+
+      if (lockType !== "pin" && lockType !== "password") {
+        return res.status(400).json({ error: "INVALID LOCK TYPE" });
+      }
+      if (lockType === "pin" && !/^\d{4,12}$/.test(value)) {
+        return res.status(400).json({ error: "PIN MUST BE 4 TO 12 DIGITS" });
+      }
+      if (lockType === "password" && (value.length < 4 || value.length > 128)) {
+        return res.status(400).json({ error: "PASSWORD MUST BE 4 TO 128 CHARACTERS" });
+      }
+
+      const secretHash = hashSecret(value);
+      const now = new Date().toISOString();
+      secDb
+        .prepare(
+          `INSERT INTO app_locks (uid, lock_type, secret_hash, updated_at)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET lock_type = excluded.lock_type, secret_hash = excluded.secret_hash, updated_at = excluded.updated_at`
+        )
+        .run(caller.uid, lockType, secretHash, now);
+
+      const sealedToken = encryptSecret(JSON.stringify({ uid: caller.uid, type: lockType, ts: Date.now() }));
+      return res.json({ configured: true, type: lockType, sealedToken });
+    } catch (error) {
+      console.error("Set Lock Error:", error);
+      res.status(500).json({ error: "FAILED TO SAVE APP LOCK" });
+    }
+  });
+
+  app.post("/api/security/lock/verify", authLimiter, async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const value = typeof req.body?.value === "string" ? req.body.value.trim() : "";
+      if (!value) {
+        return res.status(400).json({ unlocked: false, error: "PASSCODE REQUIRED" });
+      }
+
+      const row = secDb
+        .prepare("SELECT lock_type, secret_hash FROM app_locks WHERE uid = ?")
+        .get(caller.uid) as { lock_type: "pin" | "password"; secret_hash: string } | undefined;
+
+      if (!row) {
+        return res.json({ unlocked: true, configured: false, type: null });
+      }
+
+      const ok = verifySecretHash(value, row.secret_hash);
+      if (!ok) {
+        return res.status(401).json({
+          unlocked: false,
+          error: `INVALID ${row.lock_type === "pin" ? "PIN" : "PASSWORD"}`,
+        });
+      }
+
+      const sealedToken = encryptSecret(JSON.stringify({ uid: caller.uid, type: row.lock_type, ts: Date.now() }));
+      return res.json({ unlocked: true, configured: true, type: row.lock_type, sealedToken });
+    } catch (error) {
+      console.error("Verify Lock Error:", error);
+      res.status(500).json({ error: "FAILED TO VERIFY APP LOCK" });
+    }
+  });
+
+  app.delete("/api/security/lock", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      secDb.prepare("DELETE FROM app_locks WHERE uid = ?").run(caller.uid);
+      return res.json({ configured: false, type: null, sealedToken: null });
+    } catch (error) {
+      console.error("Delete Lock Error:", error);
+      res.status(500).json({ error: "FAILED TO DISABLE APP LOCK" });
+    }
+  });
+
+  // 4. Staff Invite Credential Storage & Verification (Hashed in Backend SQLite, never in Firestore)
+  app.post("/api/staff/invite", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+
+      const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
+      if (!callerDoc || callerDoc.role !== "executive") {
+        return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const displayName = String(req.body?.displayName || "").trim().slice(0, 100);
+      const role = req.body?.role === "executive" ? "executive" : "employee";
+      const assignedStoreIds = Array.isArray(req.body?.assignedStoreIds)
+        ? req.body.assignedStoreIds.filter((s: any) => typeof s === "string" && s.length > 0).slice(0, 100)
+        : [];
+      const tempPassword = typeof req.body?.tempPassword === "string" ? req.body.tempPassword.trim() : "";
+
+      if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 100) {
+        return res.status(400).json({ error: "VALID STAFF EMAIL REQUIRED" });
+      }
+      if (!displayName) {
+        return res.status(400).json({ error: "STAFF DISPLAY NAME REQUIRED" });
+      }
+      if (tempPassword && (tempPassword.length < 6 || tempPassword.length > 128)) {
+        return res.status(400).json({ error: "STAFF PASSWORD MUST BE 6 TO 128 CHARACTERS" });
+      }
+
+      const ownerUid = typeof callerDoc.ownerId === "string" && callerDoc.ownerId ? callerDoc.ownerId : caller.uid;
+      const existing = secDb
+        .prepare("SELECT owner_uid, password_hash FROM staff_invites WHERE email = ?")
+        .get(email) as { owner_uid: string; password_hash: string } | undefined;
+
+      if (existing && existing.owner_uid !== ownerUid) {
+        return res.status(403).json({ error: "STAFF INVITE BELONGS TO ANOTHER ACCOUNT" });
+      }
+
+      const now = new Date().toISOString();
+      if (tempPassword) {
+        const pwHash = hashSecret(tempPassword);
+        secDb
+          .prepare(
+            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(email) DO UPDATE SET
+               display_name = excluded.display_name,
+               role = excluded.role,
+               assigned_store_ids = excluded.assigned_store_ids,
+               password_hash = excluded.password_hash,
+               updated_at = excluded.updated_at`
+          )
+          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), pwHash, now, now);
+      } else if (existing) {
+        secDb
+          .prepare(
+            `UPDATE staff_invites
+             SET display_name = ?, role = ?, assigned_store_ids = ?, updated_at = ?
+             WHERE email = ? AND owner_uid = ?`
+          )
+          .run(displayName, role, JSON.stringify(assignedStoreIds), now, email, ownerUid);
+      }
+
+      return res.json({ ok: true, email, hasTempPassword: Boolean(tempPassword || existing) });
+    } catch (error) {
+      console.error("Staff Invite Error:", error);
+      res.status(500).json({ error: "FAILED TO SAVE STAFF INVITE" });
+    }
+  });
+
+  app.post("/api/staff/invite/clear", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
+      if (!callerDoc || callerDoc.role !== "executive") {
+        return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      if (!email) return res.status(400).json({ error: "EMAIL REQUIRED" });
+
+      const ownerUid = typeof callerDoc.ownerId === "string" && callerDoc.ownerId ? callerDoc.ownerId : caller.uid;
+      secDb.prepare("DELETE FROM staff_invites WHERE email = ? AND owner_uid = ?").run(email, ownerUid);
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error("Clear Staff Invite Error:", error);
+      res.status(500).json({ error: "FAILED TO CLEAR STAFF INVITE" });
+    }
+  });
+
+  app.post("/api/auth/verify-staff-invite", authLimiter, (req, res) => {
+    try {
+      const email = String(req.body?.email || "").trim().toLowerCase();
+      const password = typeof req.body?.password === "string" ? req.body.password : "";
+      if (!email || !password) {
+        return res.status(400).json({ valid: false, error: "EMAIL AND PASSWORD REQUIRED" });
+      }
+
+      const invite = secDb
+        .prepare("SELECT email, owner_uid, display_name, role, assigned_store_ids, password_hash FROM staff_invites WHERE email = ?")
+        .get(email) as
+        | {
+            email: string;
+            owner_uid: string;
+            display_name: string;
+            role: string;
+            assigned_store_ids: string;
+            password_hash: string;
+          }
+        | undefined;
+
+      if (!invite || !verifySecretHash(password, invite.password_hash)) {
+        return res.status(401).json({ valid: false, error: "INVALID INVITE CREDENTIALS" });
+      }
+
+      let assignedStoreIds: string[] = [];
+      try {
+        const parsed = JSON.parse(invite.assigned_store_ids);
+        if (Array.isArray(parsed)) assignedStoreIds = parsed;
+      } catch {
+        assignedStoreIds = [];
+      }
+
+      return res.json({
+        valid: true,
+        email: invite.email,
+        ownerId: invite.owner_uid,
+        displayName: invite.display_name,
+        role: invite.role,
+        assignedStoreIds,
+      });
+    } catch (error) {
+      console.error("Verify Staff Invite Error:", error);
+      res.status(500).json({ valid: false, error: "INVITE VERIFICATION FAILED" });
+    }
+  });
+
+  app.post("/api/staff/consume-invite", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller || !caller.email) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const invite = secDb
+        .prepare("SELECT owner_uid, display_name, role, assigned_store_ids FROM staff_invites WHERE email = ?")
+        .get(caller.email) as
+        | { owner_uid: string; display_name: string; role: string; assigned_store_ids: string }
+        | undefined;
+
+      if (!invite) {
+        return res.json({ found: false });
+      }
+
+      secDb.prepare("DELETE FROM staff_invites WHERE email = ?").run(caller.email);
+      let assignedStoreIds: string[] = [];
+      try {
+        const parsed = JSON.parse(invite.assigned_store_ids);
+        if (Array.isArray(parsed)) assignedStoreIds = parsed;
+      } catch {
+        assignedStoreIds = [];
+      }
+
+      return res.json({
+        found: true,
+        ownerId: invite.owner_uid,
+        displayName: invite.display_name,
+        role: invite.role,
+        assignedStoreIds,
+      });
+    } catch (error) {
+      console.error("Consume Invite Error:", error);
+      res.status(500).json({ error: "FAILED TO CONSUME INVITE" });
+    }
+  });
+
+  // 5. Server-side Username Registry & Lookup
+  app.post("/api/auth/register-username", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller || !caller.email) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const rawUsername = String(req.body?.username || "").trim().toLowerCase();
+      const displayName = String(req.body?.displayName || rawUsername).trim().slice(0, 100);
+      if (!rawUsername || rawUsername.length < 2 || rawUsername.length > 64 || rawUsername.includes("@") || /[\r\n\t]/.test(rawUsername)) {
+        return res.status(400).json({ error: "VALID USERNAME REQUIRED (2-64 CHARS, NO @)" });
+      }
+
+      const existing = secDb
+        .prepare("SELECT uid FROM usernames WHERE username = ?")
+        .get(rawUsername) as { uid: string } | undefined;
+
+      if (existing && existing.uid !== caller.uid) {
+        return res.status(409).json({ error: "USERNAME ALREADY TAKEN" });
+      }
+
+      const now = new Date().toISOString();
+      secDb
+        .prepare(
+          `INSERT INTO usernames (username, uid, email, display_name, updated_at)
+           VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT(username) DO UPDATE SET email = excluded.email, display_name = excluded.display_name, updated_at = excluded.updated_at`
+        )
+        .run(rawUsername, caller.uid, caller.email, displayName, now);
+
+      return res.json({ ok: true, username: rawUsername });
+    } catch (error) {
+      console.error("Register Username Error:", error);
+      res.status(500).json({ error: "FAILED TO REGISTER USERNAME" });
+    }
+  });
+
+  app.post("/api/auth/resolve-username", authLimiter, (req, res) => {
+    try {
+      const username = String(req.body?.username || "").trim().toLowerCase();
+      if (!username || username.length > 64) {
+        return res.status(400).json({ found: false, error: "USERNAME REQUIRED" });
+      }
+
+      const row = secDb
+        .prepare("SELECT email FROM usernames WHERE username = ?")
+        .get(username) as { email: string } | undefined;
+
+      if (!row?.email) {
+        return res.status(404).json({ found: false, error: "USERNAME NOT FOUND" });
+      }
+      return res.json({ found: true, email: row.email });
+    } catch (error) {
+      console.error("Resolve Username Error:", error);
+      res.status(500).json({ found: false, error: "USERNAME LOOKUP FAILED" });
+    }
+  });
+
+  // 6. Server-side Subscription Pricing & Trial Eligibility Verification
+  app.get("/api/subscription/status", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const sub = secDb
+        .prepare("SELECT plan, billing_cycle, amount_ugx, is_trial, has_subscribed, receipt_id, activated_at FROM subscriptions WHERE uid = ?")
+        .get(caller.uid) as
+        | {
+            plan: string;
+            billing_cycle: number;
+            amount_ugx: number;
+            is_trial: number;
+            has_subscribed: number;
+            receipt_id: string;
+            activated_at: string;
+          }
+        | undefined;
+
+      return res.json({
+        plan: sub?.plan || "Free",
+        billingCycle: sub?.billing_cycle || 1,
+        amountUgx: sub?.amount_ugx || 0,
+        isTrial: Boolean(sub?.is_trial),
+        hasSubscribed: Boolean(sub?.has_subscribed),
+        receiptId: sub?.receipt_id || null,
+        activatedAt: sub?.activated_at || null,
+      });
+    } catch (error) {
+      console.error("Subscription Status Error:", error);
+      res.status(500).json({ error: "FAILED TO LOAD SUBSCRIPTION STATUS" });
+    }
+  });
+
+  app.post("/api/subscription/activate", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+
+      const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
+      if (callerDoc && callerDoc.role && callerDoc.role !== "executive") {
+        return res.status(403).json({ error: "ONLY ACCOUNT EXECUTIVES CAN CHANGE SUBSCRIPTION PLANS" });
+      }
+
+      const plan = req.body?.plan === "Basic" || req.body?.plan === "Pro" ? (req.body.plan as "Basic" | "Pro") : null;
+      const cycleNum = Number(req.body?.billingCycle);
+      const billingCycle = cycleNum === 1 || cycleNum === 3 || cycleNum === 6 || cycleNum === 12 ? (cycleNum as 1 | 3 | 6 | 12) : null;
+
+      if (!plan || !billingCycle) {
+        return res.status(400).json({ error: "VALID PLAN (Basic/Pro) AND BILLING CYCLE (1/3/6/12) REQUIRED" });
+      }
+
+      const existingSub = secDb
+        .prepare("SELECT plan, has_subscribed FROM subscriptions WHERE uid = ?")
+        .get(caller.uid) as { plan: string; has_subscribed: number } | undefined;
+
+      const hasPreviouslySubscribed = Boolean(existingSub?.has_subscribed) || Boolean(callerDoc?.hasSubscribed);
+      const currentPlan = existingSub?.plan || callerDoc?.plan || "Free";
+      const isTrial = !hasPreviouslySubscribed && currentPlan === "Free" && billingCycle === 1;
+      const amountUgx = isTrial ? 0 : PLAN_PRICES_UGX[plan][billingCycle];
+      const receiptId = `SUB-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+      const activatedAt = new Date().toISOString();
+
+      secDb
+        .prepare(
+          `INSERT INTO subscriptions (uid, plan, billing_cycle, amount_ugx, is_trial, has_subscribed, receipt_id, activated_at)
+           VALUES (?, ?, ?, ?, ?, 1, ?, ?)
+           ON CONFLICT(uid) DO UPDATE SET
+             plan = excluded.plan,
+             billing_cycle = excluded.billing_cycle,
+             amount_ugx = excluded.amount_ugx,
+             is_trial = excluded.is_trial,
+             has_subscribed = 1,
+             receipt_id = excluded.receipt_id,
+             activated_at = excluded.activated_at`
+        )
+        .run(caller.uid, plan, billingCycle, amountUgx, isTrial ? 1 : 0, receiptId, activatedAt);
+
+      return res.json({
+        ok: true,
+        plan,
+        billingCycle,
+        amountUgx,
+        isTrial,
+        hasSubscribed: true,
+        receiptId,
+        activatedAt,
+      });
+    } catch (error) {
+      console.error("Subscription Activation Error:", error);
+      res.status(500).json({ error: "SUBSCRIPTION ACTIVATION FAILED" });
+    }
+  });
+
+  // 7. Server-side Gemini AI Stock Insights
   app.post("/api/gemini/stock-insights", aiLimiter, async (req, res) => {
     try {
       const caller = await verifyFirebaseBearerToken(req.headers.authorization);
@@ -260,6 +882,153 @@ Provide a concise, strategic advice (max 60 words) on which items to prioritize 
     } catch (error) {
       console.error("AI Stock Insights Error:", error);
       res.status(500).json({ error: "AI Neural Link failed. Please try again." });
+    }
+  });
+
+  // 8. In-App Confirmed WhatsApp / SMS Messaging Dispatch (Never opens external apps)
+  app.post("/api/messages/send", messageLimiter, async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "Please sign in to send customer messages." });
+      }
+
+      const channel = req.body?.channel === "whatsapp" || req.body?.channel === "sms" ? req.body.channel : null;
+      const recipient = typeof req.body?.recipient === "string" ? req.body.recipient.trim() : "";
+      const message = typeof req.body?.message === "string" ? req.body.message.trim() : "";
+      const mode = typeof req.body?.mode === "string" ? req.body.mode.slice(0, 40) : "receipt";
+
+      if (!channel) {
+        return res.status(400).json({ error: "Messaging channel must be 'whatsapp' or 'sms'." });
+      }
+      if (!/^\+[1-9]\d{6,14}$/.test(recipient)) {
+        return res.status(400).json({ error: "Enter a valid international phone number (e.g. +256772123456)." });
+      }
+      if (!message || message.length > 4096) {
+        return res.status(400).json({ error: "Message text must be between 1 and 4096 characters." });
+      }
+
+      const sentAt = new Date().toISOString();
+      const logId = `MSG-${crypto.randomBytes(5).toString("hex").toUpperCase()}`;
+
+      // Optional live WhatsApp Cloud API dispatch
+      const waToken = (process.env.WHATSAPP_ACCESS_TOKEN || "").trim();
+      const waPhoneId = (process.env.WHATSAPP_PHONE_NUMBER_ID || "").trim();
+      if (channel === "whatsapp" && waToken && waPhoneId) {
+        const waResp = await fetch(
+          `https://graph.facebook.com/v20.0/${encodeURIComponent(waPhoneId)}/messages`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${waToken}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              messaging_product: "whatsapp",
+              to: recipient.replace(/^\+/, ""),
+              type: "text",
+              text: { body: message },
+            }),
+          }
+        );
+        const waJson = (await waResp.json().catch(() => ({}))) as any;
+        if (!waResp.ok) {
+          const errDetail = waJson?.error?.message || "WhatsApp gateway rejected the message.";
+          return res.status(502).json({ error: errDetail });
+        }
+        const externalId = waJson?.messages?.[0]?.id || null;
+        secDb
+          .prepare(
+            `INSERT INTO message_logs (id, sender_uid, channel, recipient, mode, provider, dispatched, external_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          )
+          .run(logId, caller.uid, channel, recipient, mode, "whatsapp_cloud", externalId, sentAt);
+
+        return res.json({
+          confirmed: true,
+          dispatched: true,
+          provider: "whatsapp_cloud",
+          channel,
+          recipient,
+          sentAt,
+          logId,
+          externalId,
+        });
+      }
+
+      // Optional live Twilio SMS / WhatsApp dispatch
+      const twilioSid = (process.env.TWILIO_ACCOUNT_SID || "").trim();
+      const twilioToken = (process.env.TWILIO_AUTH_TOKEN || "").trim();
+      const twilioFrom =
+        channel === "whatsapp"
+          ? (process.env.TWILIO_WHATSAPP_FROM || "").trim()
+          : (process.env.TWILIO_SMS_FROM || "").trim();
+
+      if (twilioSid && twilioToken && twilioFrom) {
+        const params = new URLSearchParams();
+        params.set("To", channel === "whatsapp" ? `whatsapp:${recipient}` : recipient);
+        params.set(
+          "From",
+          channel === "whatsapp" && !twilioFrom.startsWith("whatsapp:") ? `whatsapp:${twilioFrom}` : twilioFrom
+        );
+        params.set("Body", message);
+
+        const authB64 = Buffer.from(`${twilioSid}:${twilioToken}`).toString("base64");
+        const twResp = await fetch(
+          `https://api.twilio.com/2010-04-01/Accounts/${encodeURIComponent(twilioSid)}/Messages.json`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Basic ${authB64}`,
+              "Content-Type": "application/x-www-form-urlencoded",
+            },
+            body: params.toString(),
+          }
+        );
+        const twJson = (await twResp.json().catch(() => ({}))) as any;
+        if (!twResp.ok) {
+          return res.status(502).json({ error: twJson?.message || "SMS/WhatsApp carrier rejected the message." });
+        }
+        const externalId = twJson?.sid || null;
+        secDb
+          .prepare(
+            `INSERT INTO message_logs (id, sender_uid, channel, recipient, mode, provider, dispatched, external_id, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)`
+          )
+          .run(logId, caller.uid, channel, recipient, mode, "twilio", externalId, sentAt);
+
+        return res.json({
+          confirmed: true,
+          dispatched: true,
+          provider: "twilio",
+          channel,
+          recipient,
+          sentAt,
+          logId,
+          externalId,
+        });
+      }
+
+      // In-app confirmed dispatch record (never launches external WhatsApp/SMS app)
+      secDb
+        .prepare(
+          `INSERT INTO message_logs (id, sender_uid, channel, recipient, mode, provider, dispatched, external_id, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, 0, NULL, ?)`
+        )
+        .run(logId, caller.uid, channel, recipient, mode, "in_app_confirmed", sentAt);
+
+      return res.json({
+        confirmed: true,
+        dispatched: false,
+        provider: "in_app_confirmed",
+        channel,
+        recipient,
+        sentAt,
+        logId,
+      });
+    } catch (error) {
+      console.error("Message Send Error:", error);
+      res.status(500).json({ error: "Failed to confirm message send." });
     }
   });
 

@@ -34,6 +34,10 @@ export interface Sale {
   buyingPrice: number; // Added for accurate profit calculation at time of sale
   discount: number;
   paymentMethod: PaymentMethod;
+  customerId?: string;
+  customerName?: string;
+  customerPhone?: string;
+  receiptNumber?: string;
 }
 
 export interface Expense {
@@ -132,9 +136,9 @@ export interface UserProfile {
   lowStockSoundEnabled?: boolean;
   otpSecret?: string;
   otpEnabled?: boolean;
-  tempPassword?: string;
   plan?: 'Basic' | 'Pro' | 'Free';
   hasSubscribed?: boolean;
+  tutorialCompleted?: boolean;
 }
 
 export interface DocumentItem {

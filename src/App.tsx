@@ -54,8 +54,7 @@ import {
   Moon,
   Target,
   History,
-  Save,
-  QrCode
+  Save
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -102,9 +101,21 @@ import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRIC
 import { auth, db } from './firebase';
 import CsvStockImportModal from './components/CsvStockImportModal';
 import { CsvPreviewRow } from './lib/csvStockImport';
-import QrScannerModal, { QrScanActionMode } from './components/QrScannerModal';
-import ProductQrLabelCard from './components/ProductQrLabelCard';
-import QrLabelSheetModal from './components/QrLabelSheetModal';
+import ProfitMarginHeatmap from './components/ProfitMarginHeatmap';
+import ReceiptDetailView, { getReceiptCustomerId, getReceiptCustomerLabel, getReceiptNumber } from './components/ReceiptDetailView';
+import SendMessageModal, { SendMessagePayload } from './components/SendMessageModal';
+import {
+  buildDebtReminderMessage,
+  buildInvoiceReminderMessage,
+  buildReceiptMessage
+} from './lib/messaging';
+import { MessageSquare } from 'lucide-react';
+import {
+  InteractiveTutorialModal,
+  HelpTutorialsHub,
+  TUTORIAL_MODULES,
+  TutorialTargetTab
+} from './components/FeatureTutorial';
 import { 
   onAuthStateChanged, 
   signInWithPopup, 
@@ -126,7 +137,8 @@ import {
   doc, 
   setDoc, 
   updateDoc, 
-  deleteDoc, 
+  deleteDoc,
+  deleteField,
   query, 
   where, 
   getDoc,
@@ -136,6 +148,21 @@ import {
   increment,
   Timestamp
 } from 'firebase/firestore';
+
+const sanitizeJsonObject = <T,>(input: T): T => {
+  if (Array.isArray(input)) {
+    return input.map(sanitizeJsonObject) as unknown as T;
+  }
+  if (input && typeof input === 'object') {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(input as Record<string, any>)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      out[k] = sanitizeJsonObject(v);
+    }
+    return out as T;
+  }
+  return input;
+};
 
 type Tab = 'portfolio' | 'history' | 'store' | 'clients' | 'calendar' | 'documents' | 'reports' | 'alerts' | 'staff' | 'stores' | 'security' | 'help' | 'subscription';
 type TimePeriod = 'daily' | 'weekly' | 'monthly' | 'yearly';
@@ -419,6 +446,72 @@ const safeStorage = {
   }
 };
 
+const normalizeDateKey = (value?: string | null): string => {
+  if (!value) return '';
+  const trimmed = String(value).trim();
+  const isoPrefix = trimmed.match(/^(\d{4}-\d{2}-\d{2})/);
+  if (isoPrefix) return isoPrefix[1];
+  const parsed = new Date(trimmed);
+  if (!isNaN(parsed.getTime())) {
+    return format(parsed, 'yyyy-MM-dd');
+  }
+  return '';
+};
+
+const safeFormatDate = (value: string | undefined | null, pattern: string, fallback = 'N/A'): string => {
+  if (!value) return fallback;
+  try {
+    const normalized = normalizeDateKey(value);
+    const parsed = normalized ? parseISO(normalized) : parseISO(String(value));
+    if (isValid(parsed)) {
+      return format(parsed, pattern);
+    }
+    const fallbackDate = new Date(String(value));
+    return isValid(fallbackDate) ? format(fallbackDate, pattern) : fallback;
+  } catch {
+    return fallback;
+  }
+};
+
+const loadDatedDraft = <T extends { date?: string }>(
+  key: string,
+  getDefault: () => T,
+  hasUserEdits: (draft: Partial<T>) => boolean
+): T => {
+  const todayStr = format(new Date(), 'yyyy-MM-dd');
+  const savedDraftsDay = safeStorage.get('rowina_drafts_day', '');
+  const defaults = getDefault();
+  const draft = safeStorage.getJSON<Partial<T>>(key, defaults);
+  const normalizedDate = normalizeDateKey(draft?.date);
+  if (savedDraftsDay !== todayStr || !normalizedDate) {
+    if (!hasUserEdits(draft)) {
+      const refreshed = { ...defaults, ...draft, date: todayStr } as T;
+      safeStorage.setJSON(key, refreshed);
+      return refreshed;
+    }
+  }
+  return { ...defaults, ...draft, date: normalizedDate || todayStr } as T;
+};
+
+const generateCustomerCode = (): string => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 6; i++) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  return `CUST-${suffix}`;
+};
+
+const generateReceiptCode = (dateStr: string): string => {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  let suffix = '';
+  for (let i = 0; i < 4; i++) {
+    suffix += chars.charAt(Math.floor(Math.random() * chars.length));
+  }
+  const compactDate = dateStr.replace(/[^0-9]/g, '').slice(2, 8) || '000000';
+  return `REC-${compactDate}-${suffix}`;
+};
+
 const VALID_TABS: Tab[] = [
   'portfolio',
   'history',
@@ -468,7 +561,9 @@ const getDefaultSaleForm = (): Partial<Sale> => ({
   productId: '',
   quantity: undefined,
   discount: undefined,
-  paymentMethod: 'Cash'
+  paymentMethod: 'Cash',
+  customerName: '',
+  customerPhone: ''
 });
 
 const getDefaultExpenseForm = (): Partial<Expense> => ({
@@ -596,7 +691,17 @@ export default function App() {
   });
   const [calendarGoalInput, setCalendarGoalInput] = useState<string>('');
   const [isSavingGoal, setIsSavingGoal] = useState(false);
-  const [historyDate, setHistoryDate] = useState<string>(() => safeStorage.get('rowina_history_date', format(new Date(), 'yyyy-MM-dd')));
+  const [historyDate, setHistoryDate] = useState<string>(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedDay = safeStorage.get('rowina_history_date_day', '');
+    const savedDate = normalizeDateKey(safeStorage.get('rowina_history_date', todayStr));
+    if (savedDay !== todayStr || !savedDate) {
+      safeStorage.set('rowina_history_date_day', todayStr);
+      safeStorage.set('rowina_history_date', todayStr);
+      return todayStr;
+    }
+    return savedDate;
+  });
   const [historyFilter, setHistoryFilter] = useState<'ALL' | 'ACTIVITY' | 'DOCUMENTS'>(() => {
     const saved = safeStorage.get('rowina_history_filter', 'ALL');
     return saved === 'ACTIVITY' || saved === 'DOCUMENTS' ? saved : 'ALL';
@@ -610,11 +715,20 @@ export default function App() {
 
   const [appLockConfig, setAppLockConfig] = useState<{
     type: 'pin' | 'password' | null;
-    value: string | null;
-  }>(() => safeStorage.getJSON('rowina_lock_config', { type: null, value: null }));
+    configured: boolean;
+    sealedToken?: string | null;
+  }>(() => {
+    const raw = safeStorage.getJSON<any>('rowina_lock_config', { type: null, configured: false, sealedToken: null });
+    const validType = raw?.type === 'pin' || raw?.type === 'password' ? raw.type : null;
+    const configured = Boolean(raw?.configured && validType);
+    return { type: validType, configured, sealedToken: typeof raw?.sealedToken === 'string' ? raw.sealedToken : null };
+  });
+  const [appLockDraftType, setAppLockDraftType] = useState<'pin' | 'password' | null>(() => appLockConfig.type);
+  const [appLockDraftValue, setAppLockDraftValue] = useState('');
+  const [isSavingAppLock, setIsSavingAppLock] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(() => {
-    const config = safeStorage.getJSON('rowina_lock_config', { type: null, value: null });
-    return !!config.type;
+    const raw = safeStorage.getJSON<any>('rowina_lock_config', { type: null, configured: false });
+    return Boolean(raw?.configured && (raw?.type === 'pin' || raw?.type === 'password'));
   });
   const [lockInput, setLockInput] = useState('');
   const [lockError, setLockError] = useState<string | null>(null);
@@ -624,14 +738,16 @@ export default function App() {
     safeStorage.getJSON('rowina_ai_insights', [])
   );
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
-  const [lastBackupAt, setLastBackupAt] = useState<string>(() => safeStorage.get('rowina_last_backup_at', ''));
-  const [lastAutoSaveAt, setLastAutoSaveAt] = useState<string>(() => safeStorage.get('rowina_last_autosave_at', initialCache.updatedAt || ''));
   const [isRestoringBackup, setIsRestoringBackup] = useState(false);
   const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const wasAuthenticatedRef = React.useRef<boolean>(false);
 
   useEffect(() => {
-    safeStorage.setJSON('rowina_lock_config', appLockConfig);
+    safeStorage.setJSON('rowina_lock_config', {
+      type: appLockConfig.type,
+      configured: appLockConfig.configured,
+      sealedToken: appLockConfig.sealedToken || null
+    });
   }, [appLockConfig]);
 
   useEffect(() => {
@@ -663,7 +779,9 @@ export default function App() {
   }, [paymentMethodFilter]);
 
   useEffect(() => {
-    safeStorage.set('rowina_history_date', historyDate);
+    const normalized = normalizeDateKey(historyDate) || format(new Date(), 'yyyy-MM-dd');
+    safeStorage.set('rowina_history_date', normalized);
+    safeStorage.set('rowina_history_date_day', format(new Date(), 'yyyy-MM-dd'));
   }, [historyDate]);
 
   useEffect(() => {
@@ -688,13 +806,13 @@ export default function App() {
 
   useEffect(() => {
     const handleVisibilityChange = () => {
-      if (document.visibilityState === 'hidden' && appLockConfig.type) {
+      if (document.visibilityState === 'hidden' && appLockConfig.configured && appLockConfig.type) {
         setIsAppLocked(true);
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
-  }, [appLockConfig.type]);
+  }, [appLockConfig.configured, appLockConfig.type]);
 
   const [stores, setStores] = useState<Store[]>(() => (Array.isArray(initialCache.stores) ? initialCache.stores : []));
   const [selectedStoreId, setSelectedStoreId] = useState<string | 'ALL'>(() => safeStorage.get('rowina_selected_store_id', 'ALL') || 'ALL');
@@ -723,9 +841,6 @@ export default function App() {
   const savedCreateModal = safeStorage.get('rowina_open_create_modal', '');
   const [isProductModalOpen, setIsProductModalOpen] = useState(() => savedCreateModal === 'product');
   const [isCsvImportModalOpen, setIsCsvImportModalOpen] = useState(false);
-  const [isQrScannerOpen, setIsQrScannerOpen] = useState(false);
-  const [isQrLabelSheetOpen, setIsQrLabelSheetOpen] = useState(false);
-  const [qrScannerMode, setQrScannerMode] = useState<QrScanActionMode>('sale');
   const [isSaleModalOpen, setIsSaleModalOpen] = useState(() => savedCreateModal === 'sale');
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(() => savedCreateModal === 'expense');
   const [isRestockModalOpen, setIsRestockModalOpen] = useState(() => savedCreateModal === 'restock');
@@ -737,6 +852,18 @@ export default function App() {
   const [isStaffModalOpen, setIsStaffModalOpen] = useState(() => savedCreateModal === 'staff');
   const [isStoreModalOpen, setIsStoreModalOpen] = useState(() => savedCreateModal === 'store');
   const [isSupportModalOpen, setIsSupportModalOpen] = useState(false);
+  const tutorialStorageKey = user?.uid || initialCachedUid || 'guest';
+  const [isTutorialOpen, setIsTutorialOpen] = useState(false);
+  const [tutorialModuleId, setTutorialModuleId] = useState<string>(() =>
+    safeStorage.get(`rowina_tutorial_module_${initialCachedUid || 'guest'}`, 'portfolio') || 'portfolio'
+  );
+  const [tutorialStepIndex, setTutorialStepIndex] = useState<number>(() => {
+    const raw = Number(safeStorage.get(`rowina_tutorial_step_${initialCachedUid || 'guest'}`, '0'));
+    return Number.isFinite(raw) && raw >= 0 ? raw : 0;
+  });
+  const [tutorialCompletedIds, setTutorialCompletedIds] = useState<string[]>(() =>
+    safeStorage.getJSON<string[]>(`rowina_tutorial_completed_${initialCachedUid || 'guest'}`, [])
+  );
   
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editingClient, setEditingClient] = useState<Client | null>(null);
@@ -744,34 +871,66 @@ export default function App() {
   const [editingStore, setEditingStore] = useState<Store | null>(null);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string>(() => safeStorage.get('rowina_selected_product_id', ''));
+  const [selectedReceiptId, setSelectedReceiptId] = useState<string>(() => safeStorage.get('rowina_selected_receipt_id', ''));
+  const [selectedHistoryReceiptId, setSelectedHistoryReceiptId] = useState<string>('');
+  const [sendMessagePayload, setSendMessagePayload] = useState<SendMessagePayload | null>(null);
+  const [clientsDebtFilter, setClientsDebtFilter] = useState<'ALL' | 'OWING'>('ALL');
   const [isPortfolioBreakdownOpen, setIsPortfolioBreakdownOpen] = useState(() => safeStorage.get('rowina_portfolio_breakdown_open', 'false') === 'true');
   
   const [productForm, setProductForm] = useState<Partial<Product>>(() => safeStorage.getJSON('rowina_draft_product', getDefaultProductForm()));
-  const [saleForm, setSaleForm] = useState<Partial<Sale>>(() => safeStorage.getJSON('rowina_draft_sale', getDefaultSaleForm()));
-  const [expenseForm, setExpenseForm] = useState<Partial<Expense>>(() => safeStorage.getJSON('rowina_draft_expense', getDefaultExpenseForm()));
-  const [restockForm, setRestockForm] = useState<Partial<Restock>>(() => safeStorage.getJSON('rowina_draft_restock', getDefaultRestockForm()));
-  const [clientForm, setClientForm] = useState<Partial<Client>>(() => safeStorage.getJSON('rowina_draft_client', getDefaultClientForm()));
-  const [clientTransactionForm, setClientTransactionForm] = useState<Partial<ClientTransaction>>(() => safeStorage.getJSON('rowina_draft_client_tx', getDefaultClientTransactionForm()));
-  const [quotationForm, setQuotationForm] = useState<Partial<Quotation>>(() => safeStorage.getJSON('rowina_draft_quotation', getDefaultQuotationForm()));
-  const [invoiceForm, setInvoiceForm] = useState<Partial<Invoice>>(() => safeStorage.getJSON('rowina_draft_invoice', getDefaultInvoiceForm()));
-  const [alertForm, setAlertForm] = useState<Partial<AlertRule>>(() => safeStorage.getJSON('rowina_draft_alert', getDefaultAlertForm()));
-  const [staffForm, setStaffForm] = useState<{ email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string }>(() =>
-    safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm())
+  const [saleForm, setSaleForm] = useState<Partial<Sale>>(() =>
+    loadDatedDraft('rowina_draft_sale', getDefaultSaleForm, (d) => Boolean(d.productId || d.quantity || d.discount))
   );
+  const [expenseForm, setExpenseForm] = useState<Partial<Expense>>(() =>
+    loadDatedDraft('rowina_draft_expense', getDefaultExpenseForm, (d) => Boolean((d.description || '').trim() || d.amount))
+  );
+  const [restockForm, setRestockForm] = useState<Partial<Restock>>(() =>
+    loadDatedDraft('rowina_draft_restock', getDefaultRestockForm, (d) => Boolean(d.productId || d.quantity))
+  );
+  const [clientForm, setClientForm] = useState<Partial<Client>>(() => safeStorage.getJSON('rowina_draft_client', getDefaultClientForm()));
+  const [clientTransactionForm, setClientTransactionForm] = useState<Partial<ClientTransaction>>(() =>
+    loadDatedDraft('rowina_draft_client_tx', getDefaultClientTransactionForm, (d) => Boolean(d.amount || (d.description || '').trim() || d.clientId))
+  );
+  const [quotationForm, setQuotationForm] = useState<Partial<Quotation>>(() =>
+    loadDatedDraft('rowina_draft_quotation', getDefaultQuotationForm, (d) => Boolean((d.clientName || '').trim() || (d.items && d.items.length > 0)))
+  );
+  const [invoiceForm, setInvoiceForm] = useState<Partial<Invoice>>(() =>
+    loadDatedDraft('rowina_draft_invoice', getDefaultInvoiceForm, (d) => Boolean((d.clientName || '').trim() || (d.items && d.items.length > 0)))
+  );
+  const [alertForm, setAlertForm] = useState<Partial<AlertRule>>(() => safeStorage.getJSON('rowina_draft_alert', getDefaultAlertForm()));
+  const [staffForm, setStaffForm] = useState<{ email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string }>(() => ({
+    ...getDefaultStaffForm(),
+    ...safeStorage.getJSON('rowina_draft_staff', {}),
+    tempPassword: ''
+  }));
   const [storeForm, setStoreForm] = useState<Partial<Store>>(() => safeStorage.getJSON('rowina_draft_store', getDefaultStoreForm()));
   
-  const [reportDate, setReportDate] = useState(() => safeStorage.get('rowina_report_date', format(new Date(), 'yyyy-MM-dd')));
+  const [reportDate, setReportDate] = useState(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedDay = safeStorage.get('rowina_report_date_day', '');
+    const savedDate = normalizeDateKey(safeStorage.get('rowina_report_date', todayStr));
+    if (savedDay !== todayStr || !savedDate) {
+      safeStorage.set('rowina_report_date_day', todayStr);
+      safeStorage.set('rowina_report_date', todayStr);
+      return todayStr;
+    }
+    return savedDate;
+  });
   const [selectedDate, setSelectedDate] = useState(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedDay = safeStorage.get('rowina_calendar_selected_date_day', '');
     const saved = safeStorage.get('rowina_calendar_selected_date', '');
-    if (saved) {
+    if (savedDay === todayStr && saved) {
       const parsed = parseISO(saved);
       if (isValid(parsed)) return parsed;
     }
     return new Date();
   });
   const [currentMonth, setCurrentMonth] = useState(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedDay = safeStorage.get('rowina_calendar_selected_date_day', '');
     const saved = safeStorage.get('rowina_calendar_selected_date', '');
-    if (saved) {
+    if (savedDay === todayStr && saved) {
       const parsed = parseISO(saved);
       if (isValid(parsed)) return parsed;
     }
@@ -810,16 +969,69 @@ export default function App() {
   }, [selectedProductId]);
 
   useEffect(() => {
+    safeStorage.set('rowina_selected_receipt_id', selectedReceiptId || '');
+  }, [selectedReceiptId]);
+
+  useEffect(() => {
+    if (documentSubTab !== 'RECEIPTS' && selectedReceiptId) {
+      setSelectedReceiptId('');
+    }
+  }, [documentSubTab]);
+
+  useEffect(() => {
     safeStorage.set('rowina_portfolio_breakdown_open', isPortfolioBreakdownOpen ? 'true' : 'false');
   }, [isPortfolioBreakdownOpen]);
 
+  const isMandatoryFirstTimeTour = Boolean(
+    user?.uid &&
+    userProfile &&
+    userProfile.id === user.uid &&
+    userProfile.tutorialCompleted === false
+  );
+
   useEffect(() => {
-    safeStorage.set('rowina_report_date', reportDate);
+    if (!user?.uid) return;
+    setTutorialCompletedIds(safeStorage.getJSON<string[]>(`rowina_tutorial_completed_${user.uid}`, []));
+    setTutorialModuleId(safeStorage.get(`rowina_tutorial_module_${user.uid}`, 'portfolio') || 'portfolio');
+    const rawStep = Number(safeStorage.get(`rowina_tutorial_step_${user.uid}`, '0'));
+    setTutorialStepIndex(Number.isFinite(rawStep) && rawStep >= 0 ? rawStep : 0);
+  }, [user?.uid]);
+
+  useEffect(() => {
+    safeStorage.setJSON(`rowina_tutorial_completed_${tutorialStorageKey}`, tutorialCompletedIds);
+  }, [tutorialStorageKey, tutorialCompletedIds]);
+
+  useEffect(() => {
+    safeStorage.set(`rowina_tutorial_module_${tutorialStorageKey}`, tutorialModuleId);
+  }, [tutorialStorageKey, tutorialModuleId]);
+
+  useEffect(() => {
+    safeStorage.set(`rowina_tutorial_step_${tutorialStorageKey}`, String(tutorialStepIndex));
+  }, [tutorialStorageKey, tutorialStepIndex]);
+
+  useEffect(() => {
+    if (!isAuthReady || !user?.uid || isAppLocked || !isMandatoryFirstTimeTour) return;
+    if (!isTutorialOpen) {
+      setIsTutorialOpen(true);
+    }
+    const visibleMods = TUTORIAL_MODULES.filter((m) => userRole === 'executive' || !m.executiveOnly);
+    const activeMod = visibleMods.find((m) => m.id === tutorialModuleId) || visibleMods[0];
+    if (activeMod && activeMod.tab !== activeTab) {
+      if (activeMod.tab === 'portfolio') setIsPortfolioBreakdownOpen(false);
+      setActiveTab(activeMod.tab);
+    }
+  }, [isAuthReady, user?.uid, isAppLocked, isMandatoryFirstTimeTour, isTutorialOpen, tutorialModuleId, userRole, activeTab]);
+
+  useEffect(() => {
+    const normalized = normalizeDateKey(reportDate) || format(new Date(), 'yyyy-MM-dd');
+    safeStorage.set('rowina_report_date', normalized);
+    safeStorage.set('rowina_report_date_day', format(new Date(), 'yyyy-MM-dd'));
   }, [reportDate]);
 
   useEffect(() => {
     if (isValid(selectedDate)) {
       safeStorage.set('rowina_calendar_selected_date', format(selectedDate, 'yyyy-MM-dd'));
+      safeStorage.set('rowina_calendar_selected_date_day', format(new Date(), 'yyyy-MM-dd'));
     }
   }, [selectedDate]);
 
@@ -841,14 +1053,17 @@ export default function App() {
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_sale', saleForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [saleForm]);
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_expense', expenseForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [expenseForm]);
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_restock', restockForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [restockForm]);
 
   useEffect(() => {
@@ -857,14 +1072,17 @@ export default function App() {
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_client_tx', clientTransactionForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [clientTransactionForm]);
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_quotation', quotationForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [quotationForm]);
 
   useEffect(() => {
     safeStorage.setJSON('rowina_draft_invoice', invoiceForm);
+    safeStorage.set('rowina_drafts_day', format(new Date(), 'yyyy-MM-dd'));
   }, [invoiceForm]);
 
   useEffect(() => {
@@ -872,7 +1090,10 @@ export default function App() {
   }, [alertForm]);
 
   useEffect(() => {
-    if (!editingStaff) safeStorage.setJSON('rowina_draft_staff', staffForm);
+    if (!editingStaff) {
+      const { tempPassword: _omitTempPassword, ...safeDraft } = staffForm;
+      safeStorage.setJSON('rowina_draft_staff', safeDraft);
+    }
   }, [staffForm, editingStaff]);
 
   useEffect(() => {
@@ -957,8 +1178,6 @@ export default function App() {
   const closeAllModals = () => {
     setIsProductModalOpen(false);
     setIsCsvImportModalOpen(false);
-    setIsQrScannerOpen(false);
-    setIsQrLabelSheetOpen(false);
     setIsSaleModalOpen(false);
     setIsExpenseModalOpen(false);
     setIsRestockModalOpen(false);
@@ -968,6 +1187,9 @@ export default function App() {
     setIsStaffModalOpen(false);
     setIsStoreModalOpen(false);
     setIsSupportModalOpen(false);
+    if (!isMandatoryFirstTimeTour) {
+      setIsTutorialOpen(false);
+    }
     setIsQuotationModalOpen(false);
     setIsInvoiceModalOpen(false);
     setEditingProduct(null);
@@ -976,31 +1198,6 @@ export default function App() {
     setEditingStore(null);
     setModalSearch('');
     safeStorage.set('rowina_open_create_modal', '');
-  };
-
-  const handleQrProductMatched = (product: Product, mode: QrScanActionMode) => {
-    closeAllModals();
-    const todayStr = format(new Date(), 'yyyy-MM-dd');
-    if (mode === 'sale') {
-      setSaleForm({
-        date: todayStr,
-        productId: product.id,
-        quantity: 1,
-        discount: undefined,
-        paymentMethod: 'Cash'
-      });
-      setIsSaleModalOpen(true);
-      setGlobalSuccess(`Scanned "${product.name}" for sale.`);
-    } else {
-      setRestockForm({
-        date: todayStr,
-        productId: product.id,
-        quantity: 1,
-        unitCost: product.buyingPrice
-      });
-      setIsRestockModalOpen(true);
-      setGlobalSuccess(`Scanned "${product.name}" for restock.`);
-    }
   };
 
   const requireAuth = (action: () => void) => {
@@ -1014,9 +1211,9 @@ export default function App() {
 
   const getDayStats = (date: Date) => {
     const dateStr = format(date, 'yyyy-MM-dd');
-    const daySales = sales.filter(s => s.date === dateStr);
-    const dayExpenses = expenses.filter(e => e.date === dateStr);
-    const dayRestocks = restocks.filter(r => r.date === dateStr);
+    const daySales = sales.filter(s => normalizeDateKey(s.date) === dateStr);
+    const dayExpenses = expenses.filter(e => normalizeDateKey(e.date) === dateStr);
+    const dayRestocks = restocks.filter(r => normalizeDateKey(r.date) === dateStr);
     
     const revenue = round(daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0));
     const expenseTotal = round(dayExpenses.reduce((acc, e) => acc + e.amount, 0));
@@ -1068,30 +1265,60 @@ export default function App() {
           safeStorage.set('rowina_last_uid', currentUser.uid);
           wasAuthenticatedRef.current = true;
 
-          const isOwnerAdmin = currentUser.email?.toLowerCase() === 'richielwondo434@gmail.com';
           const userDocRef = doc(db, 'users', currentUser.uid);
           const emailDocRef = doc(db, 'users', currentUser.email?.toLowerCase() || 'unknown');
 
+          // Sync server-side App Lock status for this user
+          currentUser.getIdToken().then(async (token) => {
+            try {
+              const lockResp = await fetch('/api/security/lock', {
+                headers: { Authorization: `Bearer ${token}` }
+              });
+              if (lockResp.ok) {
+                const lockData = await lockResp.json();
+                setAppLockConfig({
+                  type: lockData.type === 'pin' || lockData.type === 'password' ? lockData.type : null,
+                  configured: Boolean(lockData.configured),
+                  sealedToken: lockData.sealedToken || null
+                });
+                setAppLockDraftType(lockData.type === 'pin' || lockData.type === 'password' ? lockData.type : null);
+                if (!lockData.configured) {
+                  setIsAppLocked(false);
+                }
+              }
+            } catch {
+              // ignore transient lock check error
+            }
+          }).catch(() => {});
+
           // Preserve cached role when already loaded so UI does not flicker or reset tab on refresh
           const cachedSnapshot = safeStorage.getJSON<CachedAccountSnapshot>(`rowina_backup_cache_${currentUser.uid}`, {});
-          const initialRole: UserRole = isOwnerAdmin ? 'executive' : (cachedSnapshot.userProfile?.role || 'executive');
+          const initialRole: UserRole = cachedSnapshot.userProfile?.role || 'executive';
           setUserRole(initialRole);
 
           // Real-time synchronization of user profile without blocking timeouts
           unsubscribeProfile = onSnapshot(userDocRef, async (userDoc) => {
             if (userDoc.exists()) {
-              const data = userDoc.data() as UserProfile;
-              const effectiveRole: UserRole = isOwnerAdmin ? 'executive' : (data.role || 'executive');
+              const data = userDoc.data() as UserProfile & { tempPassword?: unknown };
+              const effectiveRole: UserRole = data.role || 'executive';
               const effectiveOwnerId = data.ownerId || (effectiveRole === 'executive' ? currentUser.uid : undefined);
-              setUserProfile({ ...data, role: effectiveRole, ownerId: effectiveOwnerId, id: userDoc.id });
+              const effectiveTutorialCompleted = data.tutorialCompleted === false ? false : true;
+              const { tempPassword: legacyTempPassword, ...cleanData } = data;
+              setUserProfile({
+                ...cleanData,
+                role: effectiveRole,
+                ownerId: effectiveOwnerId,
+                id: userDoc.id,
+                tutorialCompleted: effectiveTutorialCompleted
+              });
               setUserRole(effectiveRole);
 
               const backfillUpdates: Record<string, any> = {};
-              if (isOwnerAdmin && data.role !== 'executive') {
-                backfillUpdates.role = 'executive';
-              }
               if (!data.ownerId && effectiveRole === 'executive') {
                 backfillUpdates.ownerId = currentUser.uid;
+              }
+              if (legacyTempPassword !== undefined) {
+                backfillUpdates.tempPassword = deleteField();
               }
               if (Object.keys(backfillUpdates).length > 0) {
                 updateDoc(userDocRef, backfillUpdates).catch(err => console.warn("Failed to backfill user profile:", err));
@@ -1114,26 +1341,43 @@ export default function App() {
                 }
               }
 
-              const role: UserRole = isOwnerAdmin ? 'executive' : (emailDocData?.role || 'executive');
-              const displayName = emailDocData?.displayName || currentUser.displayName || '';
-              const assignedStoreIds = Array.isArray(emailDocData?.assignedStoreIds) ? emailDocData.assignedStoreIds : [];
-              const resolvedOwnerId = emailDocData?.ownerId || (role === 'executive' ? currentUser.uid : undefined);
-              const tempPassword = emailDocData?.tempPassword;
+              // Consume any server-side staff invite metadata if present
+              let consumedInvite: { ownerId?: string; displayName?: string; role?: UserRole; assignedStoreIds?: string[] } | null = null;
+              try {
+                const token = await currentUser.getIdToken();
+                const invResp = await fetch('/api/staff/consume-invite', {
+                  method: 'POST',
+                  headers: { Authorization: `Bearer ${token}` }
+                });
+                if (invResp.ok) {
+                  const invJson = await invResp.json();
+                  if (invJson?.found) {
+                    consumedInvite = invJson;
+                  }
+                }
+              } catch {
+                // optional backend invite consumption
+              }
 
-              // Omit undefined properties so Firestore setDoc never rejects the write
+              const role: UserRole = emailDocData?.role || consumedInvite?.role || 'executive';
+              const displayName = emailDocData?.displayName || consumedInvite?.displayName || currentUser.displayName || '';
+              const assignedStoreIds = Array.isArray(emailDocData?.assignedStoreIds)
+                ? emailDocData.assignedStoreIds
+                : (Array.isArray(consumedInvite?.assignedStoreIds) ? consumedInvite.assignedStoreIds : []);
+              const resolvedOwnerId = emailDocData?.ownerId || consumedInvite?.ownerId || (role === 'executive' ? currentUser.uid : undefined);
+
+              // Omit undefined properties and never store plaintext tempPassword in Firestore
               const profilePayload: Record<string, any> = {
                 email: currentUser.email || '',
                 role,
                 displayName,
                 assignedStoreIds,
                 notificationsEnabled: true,
-                lowStockSoundEnabled: true
+                lowStockSoundEnabled: true,
+                tutorialCompleted: false
               };
               if (resolvedOwnerId) {
                 profilePayload.ownerId = resolvedOwnerId;
-              }
-              if (tempPassword) {
-                profilePayload.tempPassword = tempPassword;
               }
 
               const newProfile: UserProfile = {
@@ -1143,9 +1387,9 @@ export default function App() {
                 displayName,
                 assignedStoreIds,
                 ownerId: resolvedOwnerId,
-                tempPassword,
                 notificationsEnabled: true,
-                lowStockSoundEnabled: true
+                lowStockSoundEnabled: true,
+                tutorialCompleted: false
               };
 
               try {
@@ -1228,7 +1472,6 @@ export default function App() {
     };
     safeStorage.setJSON(`rowina_backup_cache_${user.uid}`, snapshot);
     safeStorage.set('rowina_last_autosave_at', nowIso);
-    setLastAutoSaveAt(nowIso);
   }, [
     user?.uid,
     stores,
@@ -1256,7 +1499,6 @@ export default function App() {
     if (!isAuthReady || !user?.uid) return;
 
     const accountId = accountOwnerId || user.uid;
-    const isOwnerAdmin = user.email?.toLowerCase() === 'richielwondo434@gmail.com';
     const assignedStoreIds = assignedStoreIdsKey ? assignedStoreIdsKey.split(',').filter(Boolean) : [];
 
     const syncSelectedStore = (storesData: Store[]) => {
@@ -1392,7 +1634,7 @@ export default function App() {
     }, (err) => handleFirestoreError(err, OperationType.LIST, 'dailySalesGoals'));
 
     let unsubStaff: () => void = () => {};
-    if (userRole === 'executive' && (isProfileLoaded || isOwnerAdmin)) {
+    if (userRole === 'executive' && isProfileLoaded) {
       const targetOwnerIds = accountId && accountId !== user.uid ? [accountId, user.uid] : [user.uid];
       const staffQuery = targetOwnerIds.length > 1
         ? query(collection(db, 'users'), where('ownerId', 'in', targetOwnerIds))
@@ -1448,22 +1690,16 @@ export default function App() {
   };
 
   useEffect(() => {
-    const todayStr = format(new Date(), 'yyyy-MM-dd');
-    const savedTodayGoal = getGoalAmountForDate(todayStr);
-    if (savedTodayGoal > 0) {
-      setDailySalesGoal(String(savedTodayGoal));
-    }
-  }, [dailyGoals, selectedStoreId]);
+    setCalendarGoalInput('');
+  }, [selectedDate, selectedStoreId]);
 
-  useEffect(() => {
-    const dateStr = format(selectedDate, 'yyyy-MM-dd');
-    const savedDateGoal = getGoalAmountForDate(dateStr);
-    setCalendarGoalInput(savedDateGoal > 0 ? String(savedDateGoal) : '');
-  }, [selectedDate, dailyGoals, selectedStoreId]);
-
-  const saveDailyGoalToCalendar = async (dateStr: string, amountStr: string) => {
+  const saveDailyGoalToCalendar = async (dateStr: string, amountStr: string, allowClear = false) => {
     if (isSavingGoal) return;
     const trimmed = amountStr.trim();
+    if (trimmed === '' && !allowClear) {
+      setGlobalError("Enter a sales goal amount to save.");
+      return;
+    }
     const numericVal = trimmed === '' ? 0 : Number(trimmed);
     if (isNaN(numericVal) || numericVal < 0) {
       setGlobalError("Daily sales goal must be 0 or greater.");
@@ -1481,6 +1717,9 @@ export default function App() {
         setDailyGoals(prev => prev.filter(g => !(g.date === dateStr && g.storeId === storeKey)));
         if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
           setDailySalesGoal('');
+        }
+        if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
+          setCalendarGoalInput('');
         }
         if (user?.uid) {
           try {
@@ -1506,7 +1745,10 @@ export default function App() {
           goalRecord
         ]);
         if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
-          setDailySalesGoal(String(round(numericVal)));
+          setDailySalesGoal('');
+        }
+        if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
+          setCalendarGoalInput('');
         }
         if (user?.uid) {
           const { id: _ignoredId, ...payload } = goalRecord;
@@ -1570,15 +1812,17 @@ export default function App() {
     URL.revokeObjectURL(url);
 
     safeStorage.set('rowina_last_backup_at', exportedAt);
-    setLastBackupAt(exportedAt);
     setGlobalSuccess('Full backup saved to your device.');
   };
 
   const handleRestoreBackupFile = async (file: File) => {
     if (!file || isRestoringBackup) return;
     try {
+      if (file.size > 10 * 1024 * 1024) {
+        throw new Error('Backup file exceeds the 10 MB size limit.');
+      }
       const text = await file.text();
-      const parsed = JSON.parse(text);
+      const parsed = sanitizeJsonObject(JSON.parse(text));
       const data = parsed?.data || parsed;
       if (!data || typeof data !== 'object') {
         throw new Error('Invalid backup file structure.');
@@ -1616,13 +1860,17 @@ export default function App() {
           setGlobalError(null);
           try {
             const prefs = parsed?.preferences;
-            if (prefs) {
-              if (typeof prefs.currencyCode === 'string') setCurrencyCode(prefs.currencyCode);
+            if (prefs && typeof prefs === 'object') {
+              if (typeof prefs.currencyCode === 'string' && prefs.currencyCode.length <= 10) setCurrencyCode(prefs.currencyCode);
               if (prefs.theme === 'light' || prefs.theme === 'dark') setTheme(prefs.theme);
-              if (typeof prefs.dailySalesGoal === 'string') setDailySalesGoal(prefs.dailySalesGoal);
-              if (typeof prefs.selectedStoreId === 'string') setSelectedStoreId(prefs.selectedStoreId);
-              if (prefs.timePeriod) setTimePeriod(prefs.timePeriod);
-              if (prefs.paymentMethodFilter) setPaymentMethodFilter(prefs.paymentMethodFilter);
+              if (typeof prefs.dailySalesGoal === 'string' && prefs.dailySalesGoal.length <= 32) setDailySalesGoal(prefs.dailySalesGoal);
+              if (typeof prefs.selectedStoreId === 'string' && prefs.selectedStoreId.length <= 128) setSelectedStoreId(prefs.selectedStoreId);
+              if (['daily', 'weekly', 'monthly', 'yearly'].includes(prefs.timePeriod)) {
+                setTimePeriod(prefs.timePeriod as TimePeriod);
+              }
+              if (['ALL', 'Cash', 'Credit', 'Mobile Money Transfer', 'Cheque', 'Bank'].includes(prefs.paymentMethodFilter)) {
+                setPaymentMethodFilter(prefs.paymentMethodFilter as PaymentMethod | 'ALL');
+              }
             }
 
             const mergeById = <T extends { id: string }>(current: T[], incoming: T[]): T[] => {
@@ -1693,19 +1941,30 @@ export default function App() {
                 const storeId = s.storeId || fallbackStoreId;
                 if (!s.productId || !storeId || !(Number(s.quantity) > 0)) return;
                 const docId = sanitizeId(s.id, 'sale', idx);
-                ops.push(batch =>
-                  batch.set(doc(db, 'sales', docId), {
-                    userId: ownerId,
-                    storeId,
-                    date: s.date || format(new Date(), 'yyyy-MM-dd'),
-                    productId: s.productId,
-                    quantity: Number(s.quantity),
-                    sellingPrice: Number(s.sellingPrice) || 0,
-                    buyingPrice: Number(s.buyingPrice) || 0,
-                    discount: Number(s.discount) || 0,
-                    paymentMethod: String(s.paymentMethod || 'Cash').slice(0, 50)
-                  })
-                );
+                const salePayload: Record<string, any> = {
+                  userId: ownerId,
+                  storeId,
+                  date: s.date || format(new Date(), 'yyyy-MM-dd'),
+                  productId: s.productId,
+                  quantity: Number(s.quantity),
+                  sellingPrice: Number(s.sellingPrice) || 0,
+                  buyingPrice: Number(s.buyingPrice) || 0,
+                  discount: Number(s.discount) || 0,
+                  paymentMethod: String(s.paymentMethod || 'Cash').slice(0, 50)
+                };
+                if (typeof s.customerId === 'string' && s.customerId.trim()) {
+                  salePayload.customerId = s.customerId.trim().slice(0, 64);
+                }
+                if (typeof s.customerName === 'string' && s.customerName.trim()) {
+                  salePayload.customerName = s.customerName.trim().slice(0, 120);
+                }
+                if (typeof s.customerPhone === 'string' && s.customerPhone.trim()) {
+                  salePayload.customerPhone = s.customerPhone.trim().slice(0, 32);
+                }
+                if (typeof s.receiptNumber === 'string' && s.receiptNumber.trim()) {
+                  salePayload.receiptNumber = s.receiptNumber.trim().slice(0, 64);
+                }
+                ops.push(batch => batch.set(doc(db, 'sales', docId), salePayload));
               });
 
               bExpenses.forEach((e, idx) => {
@@ -2476,16 +2735,25 @@ export default function App() {
       const sellingPriceValue = Number(product.sellingPrice) || 0;
       const buyingPriceValue = Number(product.buyingPrice) || 0;
 
-      const saleData = { 
+      const recordedDate = normalizeDateKey(saleForm.date) || format(new Date(), 'yyyy-MM-dd');
+      const trimmedCustomerName = (saleForm.customerName || '').trim().slice(0, 120);
+      const trimmedCustomerPhone = (saleForm.customerPhone || '').trim().slice(0, 32);
+      const generatedCustomerId = generateCustomerCode();
+      const generatedReceiptNumber = generateReceiptCode(recordedDate);
+      const saleData: Omit<Sale, 'id'> = { 
         userId: ownerId,
         storeId,
-        date: saleForm.date || format(new Date(), 'yyyy-MM-dd'),
+        date: recordedDate,
         productId: product.id,
         quantity: qtyVal,
         sellingPrice: sellingPriceValue,
         buyingPrice: buyingPriceValue,
         discount: discountVal,
-        paymentMethod: (saleForm.paymentMethod || 'Cash') as PaymentMethod
+        paymentMethod: (saleForm.paymentMethod || 'Cash') as PaymentMethod,
+        customerId: generatedCustomerId,
+        receiptNumber: generatedReceiptNumber,
+        ...(trimmedCustomerName ? { customerName: trimmedCustomerName } : {}),
+        ...(trimmedCustomerPhone ? { customerPhone: trimmedCustomerPhone } : {})
       };
       
       batch.set(newSaleDocRef, saleData);
@@ -2503,6 +2771,8 @@ export default function App() {
 
       setSales(prev => [...prev.filter(s => s.id !== newSaleDocRef.id), { ...saleData, id: newSaleDocRef.id } as Sale]);
       setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
+      setHistoryDate(recordedDate);
+      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
       setSaleForm(getDefaultSaleForm());
       safeStorage.remove('rowina_draft_sale');
       safeStorage.set('rowina_open_create_modal', '');
@@ -2547,10 +2817,11 @@ export default function App() {
 
       const colRef = collection(db, 'expenses');
       const newDocRef = doc(colRef);
+      const recordedDate = normalizeDateKey(expenseForm.date) || format(new Date(), 'yyyy-MM-dd');
       const expenseData = { 
         userId: ownerId,
         storeId,
-        date: expenseForm.date || format(new Date(), 'yyyy-MM-dd'),
+        date: recordedDate,
         description: trimmedDesc,
         category: (expenseForm.category || 'Other') as ExpenseCategory,
         amount: amountVal
@@ -2558,6 +2829,8 @@ export default function App() {
       await withTimeout(setDoc(newDocRef, expenseData), 8000, "Recording expense timed out. Please try again.");
       
       setExpenses(prev => [...prev.filter(e => e.id !== newDocRef.id), { ...expenseData, id: newDocRef.id } as Expense]);
+      setHistoryDate(recordedDate);
+      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
       setExpenseForm(getDefaultExpenseForm());
       safeStorage.remove('rowina_draft_expense');
       safeStorage.set('rowina_open_create_modal', '');
@@ -2606,10 +2879,11 @@ export default function App() {
       const batch = writeBatch(db);
       const colRef = collection(db, 'restocks');
       const newDocRef = doc(colRef);
+      const recordedDate = normalizeDateKey(restockForm.date) || format(new Date(), 'yyyy-MM-dd');
       const restockData = { 
         userId: ownerId,
         storeId,
-        date: restockForm.date || format(new Date(), 'yyyy-MM-dd'),
+        date: recordedDate,
         productId: product.id,
         quantity: qtyVal,
         unitCost: unitCostVal 
@@ -2626,6 +2900,8 @@ export default function App() {
 
       setRestocks(prev => [...prev.filter(r => r.id !== newDocRef.id), { ...restockData, id: newDocRef.id } as Restock]);
       setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
+      setHistoryDate(recordedDate);
+      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
       setRestockForm(getDefaultRestockForm());
       safeStorage.remove('rowina_draft_restock');
       safeStorage.set('rowina_open_create_modal', '');
@@ -2809,7 +3085,7 @@ export default function App() {
       const colRef = collection(db, 'clientTransactions');
       const newDocRef = doc(colRef);
       const transactionData: any = {
-        date: clientTransactionForm.date || format(new Date(), 'yyyy-MM-dd'),
+        date: normalizeDateKey(clientTransactionForm.date) || format(new Date(), 'yyyy-MM-dd'),
         type: clientTransactionForm.type || 'CREDIT',
         description: trimmedDesc,
         userId: userProfile?.ownerId || user?.uid,
@@ -2888,6 +3164,7 @@ export default function App() {
       
       await withTimeout(setDoc(newDocRef, {
         ...quotationForm,
+        date: normalizeDateKey(quotationForm.date) || format(new Date(), 'yyyy-MM-dd'),
         clientName: trimmedClientName,
         userId: userProfile?.ownerId || user?.uid,
         storeId,
@@ -2962,6 +3239,7 @@ export default function App() {
       const newDocRef = doc(colRef);
       const invoiceData = {
         ...invoiceForm,
+        date: normalizeDateKey(invoiceForm.date) || format(new Date(), 'yyyy-MM-dd'),
         clientName: trimmedClientName,
         clientId: finalClientId,
         userId,
@@ -3198,6 +3476,26 @@ export default function App() {
         ? staffForm.assignedStoreIds.filter(Boolean)
         : [];
 
+      const idToken = await user.getIdToken();
+      const inviteResp = await fetch('/api/staff/invite', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${idToken}`
+        },
+        body: JSON.stringify({
+          email: trimmedEmail,
+          displayName: trimmedDisplayName,
+          role: staffForm.role,
+          assignedStoreIds: cleanStoreIds,
+          tempPassword: trimmedTempPassword
+        })
+      });
+      const inviteJson = await inviteResp.json().catch(() => ({}));
+      if (!inviteResp.ok) {
+        throw new Error(inviteJson?.error || "Failed to register staff invite on server.");
+      }
+
       const payload: Record<string, any> = {
         displayName: trimmedDisplayName,
         email: trimmedEmail,
@@ -3205,26 +3503,20 @@ export default function App() {
         assignedStoreIds: cleanStoreIds
       };
 
-      if (trimmedTempPassword) {
-        payload.tempPassword = trimmedTempPassword;
-      } else if (editingStaff) {
-        payload.tempPassword = null;
-      }
-
       if (editingStaff) {
         const docRef = doc(db, 'users', editingStaff.id);
-        await withTimeout(updateDoc(docRef, payload), 8000, "Saving staff details timed out. Please try again.");
+        await withTimeout(updateDoc(docRef, { ...payload, tempPassword: deleteField() }), 8000, "Saving staff details timed out. Please try again.");
         const updatedId = editingStaff.id;
         setStaff(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } as UserProfile : s));
         setEditingStaff(null);
         setGlobalSuccess(`Staff profile updated for ${trimmedDisplayName}.`);
       } else {
-        // Use email as ID for pre-authorized staff so they can be found on first login
+        // Use email as ID for pre-authorized staff so they can be found on first login (no plaintext password stored)
         const docRef = doc(db, 'users', trimmedEmail);
         const ownerUid = userProfile?.ownerId || user.uid;
         const newStaffPayload = {
           ...payload,
-          ownerId: ownerUid // Link staff to the owner of this account
+          ownerId: ownerUid
         };
         await withTimeout(setDoc(docRef, newStaffPayload), 8000, "Pre-authorizing staff member timed out. Please try again.");
         setStaff(prev => [
@@ -3392,6 +3684,18 @@ export default function App() {
         setIsSubmitting(true);
         setGlobalError(null);
         try {
+          const targetStaff = staff.find(s => s.id === staffId);
+          if (targetStaff?.email && user) {
+            const token = await user.getIdToken();
+            await fetch('/api/staff/invite/clear', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+              },
+              body: JSON.stringify({ email: targetStaff.email })
+            }).catch(() => {});
+          }
           await deleteDoc(doc(db, 'users', staffId));
           setStaff(prev => prev.filter(s => s.id !== staffId));
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
@@ -3519,7 +3823,7 @@ export default function App() {
 
   const exportToPDF = () => {
     const doc = new jsPDF();
-    const dateStr = format(parseISO(reportDate), 'MMMM dd, yyyy');
+    const dateStr = safeFormatDate(reportDate, 'MMMM dd, yyyy', reportDate);
     const storeLabel = selectedStoreId === 'ALL'
       ? 'All Stores'
       : (stores.find(s => s.id === selectedStoreId)?.name || 'Selected Store');
@@ -3544,9 +3848,10 @@ export default function App() {
     };
     
     // Stats Summary
-    const daySales = sales.filter(s => s.date === reportDate);
-    const dayExpenses = expenses.filter(e => e.date === reportDate);
-    const dayRestocks = restocks.filter(r => r.date === reportDate);
+    const reportDateKey = normalizeDateKey(reportDate) || reportDate;
+    const daySales = sales.filter(s => normalizeDateKey(s.date) === reportDateKey);
+    const dayExpenses = expenses.filter(e => normalizeDateKey(e.date) === reportDateKey);
+    const dayRestocks = restocks.filter(r => normalizeDateKey(r.date) === reportDateKey);
     
     const revenue = round(daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0));
     const totalExpenses = round(dayExpenses.reduce((acc, e) => acc + e.amount, 0));
@@ -3770,40 +4075,26 @@ export default function App() {
 
     try {
       if (authMode === 'login') {
-        // Resolve email from username if emailInput is missing or not a valid email address
+        // Resolve email from username via server-side lookup when emailInput is missing or not an email
         if (!targetEmail || !targetEmail.includes('@')) {
           if (usernameLower.includes('@')) {
             targetEmail = usernameLower;
           } else if (usernameLower) {
             let resolvedEmail: string | null = null;
-            
-            // 1. Check usernames collection doc
             try {
-              const uDoc = await getDoc(doc(db, 'usernames', usernameLower));
-              if (uDoc.exists() && uDoc.data()?.email) {
-                resolvedEmail = uDoc.data().email;
+              const resp = await fetch('/api/auth/resolve-username', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ username: usernameLower })
+              });
+              if (resp.ok) {
+                const json = await resp.json();
+                if (json?.found && typeof json.email === 'string') {
+                  resolvedEmail = json.email;
+                }
               }
             } catch (err) {
-              console.warn("Username index lookup error:", err);
-            }
-            
-            // 2. Check users collection doc by ID = username
-            if (!resolvedEmail) {
-              try {
-                const userDoc = await getDoc(doc(db, 'users', usernameLower));
-                if (userDoc.exists() && userDoc.data()?.email) {
-                  resolvedEmail = userDoc.data().email;
-                }
-              } catch (err) {
-                console.warn("User doc lookup error:", err);
-              }
-            }
-
-            // 3. Known fallback mappings for executive/owner and common handles
-            if (!resolvedEmail) {
-              if (['richie', 'richie lwondo', 'richielwondo', 'richielwondo434'].includes(usernameLower)) {
-                resolvedEmail = 'richielwondo434@gmail.com';
-              }
+              console.warn("Backend username lookup error:", err);
             }
 
             if (resolvedEmail) {
@@ -3822,37 +4113,37 @@ export default function App() {
         try {
           userCredential = await signInWithEmailAndPassword(auth, emailLower, password);
         } catch (error: any) {
-          // Check if this is a staff bypass case
-          let staffDocExists = false;
-          let staffData: any = null;
+          // Verify staff temporary invite password on backend server (never expose or compare in client)
+          let verifiedInvite: { valid?: boolean; displayName?: string } | null = null;
           try {
-            const staffDocPath = doc(db, 'users', emailLower);
-            const staffDoc = await getDoc(staffDocPath);
-            if (staffDoc.exists()) {
-              staffDocExists = true;
-              staffData = staffDoc.data();
+            const inviteResp = await fetch('/api/auth/verify-staff-invite', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ email: emailLower, password })
+            });
+            if (inviteResp.ok) {
+              verifiedInvite = await inviteResp.json();
             }
           } catch (e) {
-            console.warn("Staff bypass lookup skipped:", e);
+            console.warn("Staff invite verification error:", e);
           }
-          
-          if (staffDocExists && staffData?.tempPassword === password) {
+
+          if (verifiedInvite?.valid) {
             try {
               userCredential = await createUserWithEmailAndPassword(auth, emailLower, password);
-              if (staffData?.displayName) {
-                await updateProfile(userCredential.user, { displayName: staffData.displayName });
+              if (verifiedInvite.displayName) {
+                await updateProfile(userCredential.user, { displayName: verifiedInvite.displayName });
               }
             } catch (createErr: any) {
               if (createErr.code === 'auth/email-already-in-use') {
                 setLoginError("ACCOUNT EXISTS BUT TEMPORARY PASSWORD DID NOT MATCH AUTH SYSTEM.");
                 setShowCredentialHelpActions(true);
-                console.error("Auth exists but password mismatch with bypass data");
                 return;
               }
               throw createErr;
             }
           } else {
-            // No bypass match and signIn failed
+            // No invite match and signIn failed
             console.error("Firebase Auth sign-in failed:", error.code, error.message);
             if (error.code === 'auth/user-not-found') {
               setLoginError(`ACCOUNT NOT FOUND FOR ${emailLower.toUpperCase()}. CREATE AN ACCOUNT BELOW OR SET A PASSWORD.`);
@@ -3874,13 +4165,22 @@ export default function App() {
             return;
           }
         }
-        
-        // Register/update username mapping in Firestore for future fast login
-        if (usernameInput) {
+
+        // Register/update username mapping via backend and authenticated Firestore
+        if (usernameInput && userCredential?.user) {
           try {
+            const token = await userCredential.user.getIdToken();
+            await fetch('/api/auth/register-username', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+              },
+              body: JSON.stringify({ username: usernameLower, displayName: usernameInput })
+            });
             await setDoc(doc(db, 'usernames', usernameLower), {
               email: emailLower,
-              uid: userCredential?.user.uid,
+              uid: userCredential.user.uid,
               displayName: usernameInput
             }, { merge: true });
           } catch (e) {
@@ -3904,6 +4204,15 @@ export default function App() {
         await updateProfile(userCredential.user, { displayName: emailForm.username });
         if (usernameLower) {
           try {
+            const token = await userCredential.user.getIdToken();
+            await fetch('/api/auth/register-username', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`
+              },
+              body: JSON.stringify({ username: usernameLower, displayName: emailForm.username })
+            });
             await setDoc(doc(db, 'usernames', usernameLower), {
               email: targetEmail,
               uid: userCredential.user.uid,
@@ -4062,22 +4371,142 @@ export default function App() {
     }
   };
 
-  const handleUnlock = () => {
-    if (lockInput === appLockConfig.value) {
-      setIsAppLocked(false);
-      setLockInput('');
-      setLockError(null);
-    } else {
-      setLockError('INVALID ' + (appLockConfig.type === 'pin' ? 'PIN' : 'PASSWORD'));
-      setLockInput('');
+  const handleUnlock = async () => {
+    if (!lockInput.trim()) {
+      setLockError('ENTER ' + (appLockConfig.type === 'pin' ? 'PIN' : 'PASSWORD'));
+      return;
+    }
+    if (!user) {
+      setLockError('PLEASE SIGN IN FIRST');
+      return;
+    }
+    try {
+      const token = await user.getIdToken();
+      const resp = await fetch('/api/security/lock/verify', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ value: lockInput })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (resp.ok && data.unlocked) {
+        setIsAppLocked(false);
+        setLockInput('');
+        setLockError(null);
+      } else {
+        setLockError(data?.error || 'INVALID ' + (appLockConfig.type === 'pin' ? 'PIN' : 'PASSWORD'));
+        setLockInput('');
+      }
+    } catch {
+      setLockError('COULD NOT VERIFY LOCK. CHECK CONNECTION.');
     }
   };
 
-  const handleForgotLock = () => {
+  const handleSaveAppLock = async () => {
+    if (!user || !appLockDraftType || isSavingAppLock) return;
+    const trimmed = appLockDraftValue.trim();
+    if (appLockDraftType === 'pin' && !/^\d{4,12}$/.test(trimmed)) {
+      setGlobalError('PIN must be 4 to 12 digits.');
+      return;
+    }
+    if (appLockDraftType === 'password' && trimmed.length < 4) {
+      setGlobalError('Password must be at least 4 characters.');
+      return;
+    }
+    setIsSavingAppLock(true);
+    setGlobalError(null);
+    try {
+      const token = await user.getIdToken();
+      const resp = await fetch('/api/security/lock/set', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({ type: appLockDraftType, value: trimmed })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || 'Failed to save app lock.');
+      }
+      setAppLockConfig({
+        type: appLockDraftType,
+        configured: true,
+        sealedToken: data.sealedToken || null
+      });
+      setAppLockDraftValue('');
+      setGlobalSuccess(`${appLockDraftType === 'pin' ? 'PIN' : 'Password'} lock saved securely on server.`);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Failed to save app lock.');
+    } finally {
+      setIsSavingAppLock(false);
+    }
+  };
+
+  const handleDisableAppLock = async () => {
+    if (user) {
+      try {
+        const token = await user.getIdToken();
+        await fetch('/api/security/lock', {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` }
+        });
+      } catch {
+        // continue clearing local lock state
+      }
+    }
     safeStorage.remove('rowina_lock_config');
-    setAppLockConfig({ type: null, value: null });
+    setAppLockConfig({ type: null, configured: false, sealedToken: null });
+    setAppLockDraftType(null);
+    setAppLockDraftValue('');
     setIsAppLocked(false);
-    handleLogout();
+    setGlobalSuccess('App lock disabled.');
+  };
+
+  const handleForgotLock = async () => {
+    await handleDisableAppLock();
+    await handleLogout();
+  };
+
+  const handleActivateSubscription = async (plan: 'Basic' | 'Pro') => {
+    if (!user?.uid) {
+      setGlobalError('Please sign in to manage subscriptions.');
+      return;
+    }
+    setConfirmModal(prev => ({ ...prev, isOpen: false }));
+    try {
+      setIsSubmitting(true);
+      const token = await user.getIdToken();
+      const resp = await fetch('/api/subscription/activate', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`
+        },
+        body: JSON.stringify({
+          plan,
+          billingCycle: Number(billingCycle)
+        })
+      });
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        throw new Error(data?.error || 'Subscription verification failed.');
+      }
+
+      const userRef = doc(db, 'users', user.uid);
+      await updateDoc(userRef, {
+        plan: data.plan,
+        hasSubscribed: Boolean(data.hasSubscribed)
+      });
+      setUserProfile(prev => prev ? { ...prev, plan: data.plan, hasSubscribed: Boolean(data.hasSubscribed) } : null);
+      setGlobalSuccess(`${data.plan} plan activated (${data.receiptId}).`);
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Subscription activation failed.');
+    } finally {
+      setIsSubmitting(false);
+    }
   };
 
   const handleLogout = async () => {
@@ -4353,7 +4782,7 @@ export default function App() {
     );
   }
 
-  if (isAppLocked && appLockConfig.type && user) {
+  if (isAppLocked && appLockConfig.configured && appLockConfig.type && user) {
     return (
       <div className="min-h-screen bg-rowina-black flex items-center justify-center p-6">
         <div className="max-w-md w-full space-y-12 text-center">
@@ -4373,7 +4802,8 @@ export default function App() {
 
             <div className="space-y-4">
               <input 
-                type={appLockConfig.type === 'pin' ? 'number' : 'password'}
+                type="password"
+                inputMode={appLockConfig.type === 'pin' ? 'numeric' : 'text'}
                 placeholder={appLockConfig.type === 'pin' ? '••••' : 'PASSWORD'}
                 value={lockInput}
                 onChange={e => setLockInput(e.target.value)}
@@ -4527,7 +4957,7 @@ export default function App() {
                 <span className="absolute top-0 right-0 w-3 h-3 bg-rowina-blue rounded-full border-2 border-rowina-black" />
               )}
             </div>
-            {appLockConfig.type && (
+            {appLockConfig.configured && appLockConfig.type && (
               <button 
                 onClick={() => requireAuth(() => setIsAppLocked(true))}
                 className="w-12 h-12 rounded-full border border-zinc-800 flex items-center justify-center text-zinc-500 hover:text-rowina-blue hover:border-rowina-blue transition-all"
@@ -4724,7 +5154,7 @@ export default function App() {
                   {timePeriod === 'daily' ? format(new Date(), 'MMMM dd, yyyy') : 'Aggregate Performance'}
                 </p>
               </div>
-              <div className="flex flex-wrap gap-3 w-full md:w-auto">
+              <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
                 <div className="relative flex-1 md:flex-none">
                   <select 
                     value={timePeriod}
@@ -4753,6 +5183,44 @@ export default function App() {
                   </select>
                   <ChevronDown className="absolute right-3 top-1/2 -translate-y-1/2 text-zinc-600 pointer-events-none" size={12} />
                 </div>
+                <button
+                  type="button"
+                  onClick={() => requireAuth(() => {
+                    closeAllModals();
+                    const todayStr = format(new Date(), 'yyyy-MM-dd');
+                    setSaleForm(prev => {
+                      const hasDraft = Boolean(prev.productId || prev.quantity || prev.discount);
+                      return {
+                        ...getDefaultSaleForm(),
+                        ...prev,
+                        date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr
+                      };
+                    });
+                    setIsSaleModalOpen(true);
+                  })}
+                  className="text-[10px] rowina-mono font-bold text-rowina-blue border border-rowina-blue/30 px-3.5 py-2 rounded-2xl hover:bg-rowina-blue/10 transition-all cursor-pointer active:scale-95 whitespace-nowrap"
+                >
+                  ADD SALE
+                </button>
+                <button
+                  type="button"
+                  onClick={() => requireAuth(() => {
+                    closeAllModals();
+                    const todayStr = format(new Date(), 'yyyy-MM-dd');
+                    setExpenseForm(prev => {
+                      const hasDraft = Boolean((prev.description || '').trim() || prev.amount);
+                      return {
+                        ...getDefaultExpenseForm(),
+                        ...prev,
+                        date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr
+                      };
+                    });
+                    setIsExpenseModalOpen(true);
+                  })}
+                  className="text-[10px] rowina-mono font-bold text-zinc-400 border border-zinc-800 px-3.5 py-2 rounded-2xl hover:text-white hover:bg-white/5 transition-all cursor-pointer active:scale-95 whitespace-nowrap"
+                >
+                  ADD EXPENSE
+                </button>
               </div>
             </div>
 
@@ -4801,9 +5269,13 @@ export default function App() {
 
             {/* Daily Sales Goal */}
             {(() => {
+              const todayStr = format(new Date(), 'yyyy-MM-dd');
               const todayRevenue = getDayStats(new Date()).revenue;
-              const goalValue = Number(dailySalesGoal);
-              const hasGoal = dailySalesGoal.trim() !== '' && Number.isFinite(goalValue) && goalValue > 0;
+              const savedTodayGoal = getGoalAmountForDate(todayStr);
+              const typedGoalValue = Number(dailySalesGoal);
+              const hasTypedGoal = dailySalesGoal.trim() !== '' && Number.isFinite(typedGoalValue) && typedGoalValue > 0;
+              const goalValue = savedTodayGoal > 0 ? savedTodayGoal : (hasTypedGoal ? typedGoalValue : 0);
+              const hasGoal = goalValue > 0;
               const rawPercent = hasGoal ? (todayRevenue / goalValue) * 100 : 0;
               const clampedPercent = Math.min(Math.max(rawPercent, 0), 100);
               const remaining = hasGoal ? Math.max(0, round(goalValue - todayRevenue)) : 0;
@@ -4871,7 +5343,7 @@ export default function App() {
                           onKeyDown={(e) => {
                             if (e.key === 'Enter') {
                               e.preventDefault();
-                              saveDailyGoalToCalendar(format(new Date(), 'yyyy-MM-dd'), dailySalesGoal);
+                              saveDailyGoalToCalendar(todayStr, dailySalesGoal);
                             }
                           }}
                           placeholder="SET DAILY GOAL..."
@@ -4892,12 +5364,22 @@ export default function App() {
                       <button
                         type="button"
                         disabled={isSavingGoal}
-                        onClick={() => saveDailyGoalToCalendar(format(new Date(), 'yyyy-MM-dd'), dailySalesGoal)}
+                        onClick={() => saveDailyGoalToCalendar(todayStr, dailySalesGoal)}
                         className="px-4 py-3 rounded-2xl rowina-mono text-[10px] font-bold uppercase tracking-widest flex items-center justify-center gap-2 border border-rowina-blue/40 bg-rowina-blue/10 text-rowina-blue hover:bg-rowina-blue hover:text-black transition-all cursor-pointer disabled:opacity-50 shrink-0"
                       >
                         <Save size={14} />
                         {isSavingGoal ? 'SAVING...' : 'SAVE TO CALENDAR'}
                       </button>
+                      {savedTodayGoal > 0 && (
+                        <button
+                          type="button"
+                          disabled={isSavingGoal}
+                          onClick={() => saveDailyGoalToCalendar(todayStr, '', true)}
+                          className="px-3.5 py-3 rounded-2xl rowina-mono text-[10px] font-bold uppercase tracking-widest border border-zinc-800 text-zinc-400 hover:text-rose-500 hover:border-rose-500/30 transition-all cursor-pointer disabled:opacity-50 shrink-0"
+                        >
+                          CLEAR
+                        </button>
+                      )}
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
@@ -5070,96 +5552,6 @@ export default function App() {
               </div>
             </div>
 
-            <div className="space-y-4 mt-8">
-              <div className="flex justify-between items-center">
-                <h3 className="rowina-mono text-xs font-bold text-zinc-500 uppercase tracking-widest">Recent Activity</h3>
-                <div className="flex gap-2">
-                  <button
-                    type="button"
-                    onClick={() => requireAuth(() => {
-                      closeAllModals();
-                      setSaleForm(prev => ({ ...getDefaultSaleForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
-                      setIsSaleModalOpen(true);
-                    })}
-                    className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 px-3 py-1 rounded-full hover:bg-rowina-blue/10 transition-all cursor-pointer active:scale-95"
-                  >
-                    ADD SALE
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => requireAuth(() => {
-                      closeAllModals();
-                      setExpenseForm(prev => ({ ...getDefaultExpenseForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
-                      setIsExpenseModalOpen(true);
-                    })}
-                    className="text-[10px] rowina-mono text-zinc-500 border border-zinc-800 px-3 py-1 rounded-full hover:bg-white/5 transition-all cursor-pointer active:scale-95"
-                  >
-                    ADD EXPENSE
-                  </button>
-                </div>
-              </div>
-              
-              {[...sales, ...expenses, ...restocks]
-                .filter(item => {
-                  if ('productId' in item && 'sellingPrice' in item) {
-                    return paymentMethodFilter === 'ALL' || (item as Sale).paymentMethod === paymentMethodFilter;
-                  }
-                  return true;
-                })
-                .sort((a, b) => parseISO(b.date).getTime() - parseISO(a.date).getTime())
-                .slice(0, 10)
-                .map((item, i) => {
-                  const isSale = 'productId' in item && 'sellingPrice' in item;
-                  const isRestock = 'productId' in item && 'unitCost' in item;
-                  
-                  return (
-                    <div key={i} className="flex justify-between items-center py-4 border-b border-zinc-800/50">
-                      <div className="flex items-center gap-4">
-                        <div className={cn(
-                          "p-2 rounded-lg", 
-                          isSale ? "bg-rowina-blue/10 text-rowina-blue" : 
-                          isRestock ? "bg-emerald-500/10 text-emerald-500" : 
-                          "bg-zinc-800 text-zinc-400"
-                        )}>
-                          {isSale ? <ShoppingCart size={16} /> : 
-                           isRestock ? <Package size={16} /> : 
-                           <ReceiptIndianRupee size={16} />}
-                        </div>
-                        <div>
-                          <p className="text-sm font-bold text-white">
-                            {isSale || isRestock ? products.find(p => p.id === item.productId)?.name : (item as Expense).description}
-                          </p>
-                          <p className="rowina-mono text-[8px] text-zinc-600">
-                            {format(parseISO(item.date), 'MMM dd, yyyy')}
-                            {isSale && (
-                              <>
-                                <span className="ml-2">• QTY: {item.quantity}</span>
-                                <span className="ml-2 text-rowina-blue/60">• {(item as Sale).paymentMethod?.toUpperCase()}</span>
-                                {item.discount > 0 && <span className="ml-2 text-rose-500/80">• DISC: {f(item.discount)}</span>}
-                              </>
-                            )}
-                            {isRestock && (
-                              <>
-                                <span className="ml-2 text-emerald-500/80">• RESTOCK QTY: {item.quantity}</span>
-                              </>
-                            )}
-                          </p>
-                        </div>
-                      </div>
-                      <p className={cn(
-                        "font-bold", 
-                        isSale ? "text-rowina-blue" : 
-                        isRestock ? "text-emerald-500" : 
-                        "text-zinc-500"
-                      )}>
-                        {isSale ? f(item.quantity * item.sellingPrice - item.discount) : 
-                         isRestock ? `+${item.quantity}` : 
-                         f((item as Expense).amount)}
-                      </p>
-                    </div>
-                  );
-                })}
-            </div>
               </>
             ) : (
               (() => {
@@ -5475,27 +5867,6 @@ export default function App() {
                 <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
                   <h2 className="text-2xl font-bold rowina-title">Stock Store</h2>
                   <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-                    <button
-                      type="button"
-                      onClick={() => requireAuth(() => {
-                        closeAllModals();
-                        setQrScannerMode('sale');
-                        setIsQrScannerOpen(true);
-                      })}
-                      className="text-[10px] rowina-mono text-rowina-blue border border-rowina-blue/30 bg-rowina-blue/10 px-3 sm:px-4 py-2 rounded-full hover:bg-rowina-blue hover:text-black transition-all flex items-center gap-2 cursor-pointer font-bold"
-                    >
-                      <QrCode size={14} /> SCAN QR
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => requireAuth(() => {
-                        closeAllModals();
-                        setIsQrLabelSheetOpen(true);
-                      })}
-                      className="text-[10px] rowina-mono text-white border border-zinc-700 bg-zinc-900/70 px-3 sm:px-4 py-2 rounded-full hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center gap-2 cursor-pointer font-bold"
-                    >
-                      <Printer size={14} /> QR LABELS
-                    </button>
                     <button 
                       type="button"
                       onClick={() => requireAuth(() => { closeAllModals(); setIsCsvImportModalOpen(true); })}
@@ -5507,7 +5878,15 @@ export default function App() {
                       type="button"
                       onClick={() => requireAuth(() => {
                         closeAllModals();
-                        setRestockForm(prev => ({ ...getDefaultRestockForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
+                        const todayStr = format(new Date(), 'yyyy-MM-dd');
+                        setRestockForm(prev => {
+                          const hasDraft = Boolean(prev.productId || prev.quantity);
+                          return {
+                            ...getDefaultRestockForm(),
+                            ...prev,
+                            date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr
+                          };
+                        });
                         setIsRestockModalOpen(true);
                       })}
                       className="text-[10px] rowina-mono text-emerald-500 border border-emerald-500/30 px-3 sm:px-4 py-2 rounded-full hover:bg-emerald-500/10 transition-all flex items-center gap-2 cursor-pointer"
@@ -5609,7 +5988,12 @@ export default function App() {
                     onClick={() => {
                       const product = products.find(p => p.id === selectedProductId);
                       if (product) {
-                        setRestockForm({ ...restockForm, productId: product.id, unitCost: product.buyingPrice });
+                        setRestockForm({
+                          ...getDefaultRestockForm(),
+                          date: format(new Date(), 'yyyy-MM-dd'),
+                          productId: product.id,
+                          unitCost: product.buyingPrice
+                        });
                         setModalSearch('');
                         setIsRestockModalOpen(true);
                       }
@@ -5865,8 +6249,6 @@ export default function App() {
                           </div>
                         </div>
                       )}
-
-                      <ProductQrLabelCard product={product} priceLabel={f(product.sellingPrice)} />
 
                       <div className="space-y-4">
                         <h3 className="rowina-mono text-xs font-bold text-zinc-500 uppercase tracking-widest">Sales History</h3>
@@ -6148,7 +6530,7 @@ export default function App() {
                             disabled={isSavingGoal}
                             onClick={() => {
                               setCalendarGoalInput('');
-                              saveDailyGoalToCalendar(selectedDateStr, '');
+                              saveDailyGoalToCalendar(selectedDateStr, '', true);
                             }}
                             className="px-3 py-2 rounded-xl rowina-mono text-[10px] font-bold uppercase tracking-widest border border-zinc-800 text-zinc-400 hover:text-rose-500 hover:border-rose-500/30 transition-all cursor-pointer"
                           >
@@ -6242,18 +6624,66 @@ export default function App() {
           >
             {(() => {
               const todayStr = format(new Date(), 'yyyy-MM-dd');
-              const daySales = sales.filter(s => s.date === historyDate);
-              const dayExpenses = expenses.filter(e => e.date === historyDate);
-              const dayRestocks = restocks.filter(r => r.date === historyDate);
-              const dayClientTxs = clientTransactions.filter(t => t.date === historyDate);
-              const dayInvoices = invoices.filter(inv => inv.date === historyDate);
-              const dayQuotations = quotations.filter(q => q.date === historyDate);
+              const activeHistoryDate = normalizeDateKey(historyDate) || todayStr;
+              const daySales = sales.filter(s => normalizeDateKey(s.date) === activeHistoryDate);
+              const dayExpenses = expenses.filter(e => normalizeDateKey(e.date) === activeHistoryDate);
+              const dayRestocks = restocks.filter(r => normalizeDateKey(r.date) === activeHistoryDate);
+              const dayClientTxs = clientTransactions.filter(t => normalizeDateKey(t.date) === activeHistoryDate);
+              const dayInvoices = invoices.filter(inv => normalizeDateKey(inv.date) === activeHistoryDate);
+              const dayQuotations = quotations.filter(q => normalizeDateKey(q.date) === activeHistoryDate);
+
+              const latestSaleDate = sales.reduce<string>((latest, s) => {
+                const key = normalizeDateKey(s.date);
+                return key && key > latest ? key : latest;
+              }, '');
 
               const dayRevenue = round(daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0));
               const dayExpenseTotal = round(dayExpenses.reduce((acc, e) => acc + e.amount, 0));
               const dayRestockCost = round(dayRestocks.reduce((acc, r) => acc + (r.quantity * r.unitCost), 0));
               const totalDocumentsCount = daySales.length + dayInvoices.length + dayQuotations.length;
               const activityEntriesCount = daySales.length + dayExpenses.length + dayRestocks.length + dayClientTxs.length;
+
+              const selectedHistorySale = selectedHistoryReceiptId ? sales.find(s => s.id === selectedHistoryReceiptId) : undefined;
+              if (selectedHistorySale) {
+                const matchedClientPhone =
+                  (selectedHistorySale.customerPhone || '').trim() ||
+                  (selectedHistorySale.customerName
+                    ? clients.find(c => c.name.trim().toLowerCase() === selectedHistorySale.customerName!.trim().toLowerCase())?.phone || ''
+                    : '');
+                return (
+                  <ReceiptDetailView
+                    sale={selectedHistorySale}
+                    product={products.find(p => p.id === selectedHistorySale.productId)}
+                    store={stores.find(st => st.id === selectedHistorySale.storeId)}
+                    issuedBy={userProfile?.displayName || userProfile?.email || undefined}
+                    customerPhone={matchedClientPhone}
+                    backLabel="BACK TO HISTORY"
+                    formattedDate={safeFormatDate(selectedHistorySale.date, 'MMMM dd, yyyy')}
+                    f={f}
+                    onBack={() => setSelectedHistoryReceiptId('')}
+                    onSendMessage={() => {
+                      const prod = products.find(p => p.id === selectedHistorySale.productId);
+                      const st = stores.find(s => s.id === selectedHistorySale.storeId);
+                      const formattedDate = safeFormatDate(selectedHistorySale.date, 'MMMM dd, yyyy');
+                      setSendMessagePayload({
+                        mode: 'receipt',
+                        title: `Send Receipt ${getReceiptNumber(selectedHistorySale)}`,
+                        subtitle: `${prod?.name || 'Sold Item'} • ${getReceiptCustomerLabel(selectedHistorySale)}`,
+                        recipientName: getReceiptCustomerLabel(selectedHistorySale),
+                        initialPhone: matchedClientPhone,
+                        message: buildReceiptMessage({
+                          sale: selectedHistorySale,
+                          product: prod,
+                          store: st,
+                          issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                          formattedDate,
+                          f
+                        })
+                      });
+                    }}
+                  />
+                );
+              }
 
               return (
                 <>
@@ -6264,20 +6694,20 @@ export default function App() {
                         <h2 className="text-2xl font-bold rowina-title">Daily History</h2>
                       </div>
                       <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">
-                        Activity &amp; Documents for {format(parseISO(historyDate), 'MMMM dd, yyyy')}
+                        Activity &amp; Documents for {safeFormatDate(activeHistoryDate, 'MMMM dd, yyyy', activeHistoryDate)}
                       </p>
                     </div>
                     <div className="flex flex-wrap items-center gap-3 w-full md:w-auto">
                       <input
                         type="date"
-                        value={historyDate}
+                        value={activeHistoryDate}
                         onChange={(e) => {
                           if (e.target.value) setHistoryDate(e.target.value);
                         }}
                         aria-label="History date"
                         className="bg-rowina-gray border border-zinc-800 rounded-2xl px-4 py-2 text-[10px] rowina-mono font-bold text-white focus:border-rowina-blue outline-none cursor-pointer"
                       />
-                      {historyDate !== todayStr && (
+                      {activeHistoryDate !== todayStr && (
                         <button
                           type="button"
                           onClick={() => setHistoryDate(todayStr)}
@@ -6286,6 +6716,33 @@ export default function App() {
                           TODAY
                         </button>
                       )}
+                      {daySales.length === 0 && latestSaleDate && latestSaleDate !== activeHistoryDate && (
+                        <button
+                          type="button"
+                          onClick={() => setHistoryDate(latestSaleDate)}
+                          className="px-4 py-2 rounded-2xl text-[10px] rowina-mono font-bold uppercase tracking-widest border border-emerald-500/30 text-emerald-500 hover:bg-emerald-500/10 transition-all cursor-pointer"
+                        >
+                          LATEST SALE ({safeFormatDate(latestSaleDate, 'MMM dd')})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => requireAuth(() => {
+                          closeAllModals();
+                          setSaleForm(prev => {
+                            const hasDraft = Boolean(prev.productId || prev.quantity || prev.discount);
+                            return {
+                              ...getDefaultSaleForm(),
+                              ...prev,
+                              date: hasDraft ? (normalizeDateKey(prev.date) || activeHistoryDate) : activeHistoryDate
+                            };
+                          });
+                          setIsSaleModalOpen(true);
+                        })}
+                        className="px-4 py-2 rounded-2xl text-[10px] rowina-mono font-bold uppercase tracking-widest border border-rowina-blue/30 text-rowina-blue hover:bg-rowina-blue/10 transition-all cursor-pointer"
+                      >
+                        ADD SALE
+                      </button>
                     </div>
                   </div>
 
@@ -6346,7 +6803,9 @@ export default function App() {
                         <EmptyState
                           icon={Activity}
                           title="No Activity Recorded"
-                          description={`No sales, expenses, restocks, or ledger entries were recorded on ${format(parseISO(historyDate), 'MMM dd, yyyy')}.`}
+                          description={`No sales, expenses, restocks, or ledger entries were recorded on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
+                          actionLabel={latestSaleDate && latestSaleDate !== activeHistoryDate ? `VIEW LATEST SALE (${safeFormatDate(latestSaleDate, 'MMM dd').toUpperCase()})` : undefined}
+                          onAction={latestSaleDate && latestSaleDate !== activeHistoryDate ? () => setHistoryDate(latestSaleDate) : undefined}
                         />
                       ) : (
                         <div className="divide-y divide-zinc-800/60">
@@ -6461,36 +6920,88 @@ export default function App() {
                           <EmptyState
                             icon={FileText}
                             title="No Documents for This Day"
-                            description={`No receipts, invoices, or quotations were issued on ${format(parseISO(historyDate), 'MMM dd, yyyy')}.`}
+                            description={`No receipts, invoices, or quotations were issued on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
                           />
                         </div>
                       ) : (
                         <div className="grid grid-cols-1 gap-4">
                           {daySales.map(sale => {
                             const product = products.find(p => p.id === sale.productId);
+                            const customerLabel = getReceiptCustomerLabel(sale);
+                            const customerId = getReceiptCustomerId(sale);
+                            const receiptNo = getReceiptNumber(sale);
                             return (
-                              <div key={`doc-rec-${sale.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                                <div>
-                                  <div className="flex items-center gap-2 mb-1">
+                              <div
+                                key={`doc-rec-${sale.id}`}
+                                onClick={() => setSelectedHistoryReceiptId(sale.id)}
+                                className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center cursor-pointer hover:border-rowina-blue/50 transition-all group"
+                              >
+                                <div className="min-w-0 pr-4">
+                                  <div className="flex flex-wrap items-center gap-2 mb-1">
                                     <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
                                       RECEIPT
                                     </span>
+                                    <span className="rowina-mono text-[8px] text-zinc-400 uppercase">{receiptNo}</span>
                                     <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                      {format(parseISO(sale.date), 'MMM dd, yyyy')}
+                                      {safeFormatDate(sale.date, 'MMM dd, yyyy')}
                                     </p>
                                   </div>
-                                  <h4 className="font-bold text-white text-lg">{product?.name || 'Unknown Item'}</h4>
-                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                  <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
+                                  <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
+                                    {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
+                                  </p>
+                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">
                                     METHOD: {sale.paymentMethod} • QTY: {sale.quantity}
                                   </p>
                                 </div>
-                                <div className="text-right">
+                                <div className="text-right shrink-0">
                                   <p className="text-xl font-bold text-rowina-blue">
                                     {f(sale.quantity * sale.sellingPrice - sale.discount)}
                                   </p>
-                                  <p className="rowina-mono text-[8px] font-bold text-zinc-500 mt-2 uppercase">
-                                    ISSUED RECEIPT
-                                  </p>
+                                  <div className="flex items-center justify-end gap-3 mt-2">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const st = stores.find(s => s.id === sale.storeId);
+                                        const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
+                                        const matchedPhone =
+                                          (sale.customerPhone || '').trim() ||
+                                          (sale.customerName
+                                            ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
+                                            : '');
+                                        setSendMessagePayload({
+                                          mode: 'receipt',
+                                          title: `Send Receipt ${receiptNo}`,
+                                          subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
+                                          recipientName: customerLabel,
+                                          initialPhone: matchedPhone,
+                                          message: buildReceiptMessage({
+                                            sale,
+                                            product,
+                                            store: st,
+                                            issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                                            formattedDate,
+                                            f
+                                          })
+                                        });
+                                      }}
+                                      className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <MessageCircle size={10} /> SEND
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedHistoryReceiptId(sale.id);
+                                        setTimeout(() => window.print(), 120);
+                                      }}
+                                      className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Printer size={10} /> PRINT RECEIPT
+                                    </button>
+                                  </div>
                                 </div>
                               </div>
                             );
@@ -6511,7 +7022,7 @@ export default function App() {
                                     {inv.status}
                                   </span>
                                   <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                    {format(parseISO(inv.date), 'MMM dd, yyyy')}
+                                    {safeFormatDate(inv.date, 'MMM dd, yyyy')}
                                   </p>
                                 </div>
                                 <h4 className="font-bold text-white text-lg">{inv.clientName}</h4>
@@ -6522,13 +7033,41 @@ export default function App() {
                               <div className="text-right">
                                 <p className="text-xl font-bold text-white">{f(inv.totalAmount)}</p>
                                 {inv.status !== 'Paid' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handlePayInvoice(inv)}
-                                    className="mt-2 px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
-                                  >
-                                    PAY
-                                  </button>
+                                  <div className="flex items-center justify-end gap-2 mt-2">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const matchedClient = clients.find(
+                                          c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
+                                        );
+                                        const st = stores.find(s => s.id === inv.storeId);
+                                        const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
+                                        setSendMessagePayload({
+                                          mode: 'invoice_reminder',
+                                          title: `Invoice Reminder • ${inv.clientName}`,
+                                          subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
+                                          recipientName: inv.clientName,
+                                          initialPhone: matchedClient?.phone || '',
+                                          message: buildInvoiceReminderMessage({
+                                            invoice: inv,
+                                            storeName: st?.name,
+                                            formattedDate,
+                                            f
+                                          })
+                                        });
+                                      }}
+                                      className="px-3 py-1 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold cursor-pointer flex items-center gap-1"
+                                    >
+                                      <MessageCircle size={10} /> REMIND
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => handlePayInvoice(inv)}
+                                      className="px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
+                                    >
+                                      PAY
+                                    </button>
+                                  </div>
                                 )}
                               </div>
                             </div>
@@ -6545,7 +7084,7 @@ export default function App() {
                                     {q.status}
                                   </span>
                                   <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                    {format(parseISO(q.date), 'MMM dd, yyyy')}
+                                    {safeFormatDate(q.date, 'MMM dd, yyyy')}
                                   </p>
                                 </div>
                                 <h4 className="font-bold text-white text-lg">{q.clientName}</h4>
@@ -6585,87 +7124,221 @@ export default function App() {
             exit={{ opacity: 0, y: -10 }}
             className="space-y-8"
           >
-            <div className="flex justify-between items-center">
-              <h2 className="text-2xl font-bold rowina-title">Business Documents</h2>
-              <div className="flex gap-2">
-                <button 
-                  onClick={() => requireAuth(() => {
-                    setQuotationForm(prev => ({ ...getDefaultQuotationForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
-                    setIsQuotationModalOpen(true);
-                  })}
-                  className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-rowina-blue hover:text-black transition-all"
-                >
-                  NEW QUOTE
-                </button>
-                <button 
-                  onClick={() => requireAuth(() => {
-                    setInvoiceForm(prev => ({ ...getDefaultInvoiceForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
-                    setIsInvoiceModalOpen(true);
-                  })}
-                  className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-emerald-500 hover:text-black transition-all"
-                >
-                  NEW INVOICE
-                </button>
-              </div>
-            </div>
+            {(() => {
+              const selectedReceiptSale = documentSubTab === 'RECEIPTS' && selectedReceiptId
+                ? sales.find(s => s.id === selectedReceiptId)
+                : undefined;
 
-            <div className="flex gap-4 border-b border-zinc-800 pb-2">
-               {['RECEIPTS', 'INVOICES', 'QUOTATIONS'].map(sub => (
-                 <button
-                   key={sub}
-                   onClick={() => setDocumentSubTab(sub as any)}
-                   className={cn(
-                     "pb-2 rowina-mono text-[10px] font-bold tracking-widest transition-all px-2",
-                     documentSubTab === sub ? "text-rowina-blue border-b-2 border-rowina-blue" : "text-zinc-500 hover:text-zinc-300"
-                   )}
-                 >
-                   {sub}
-                 </button>
-               ))}
-            </div>
-
-            {documentSubTab === 'RECEIPTS' && (
-              <div className="space-y-4">
-                <div className="relative">
-                  <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={16} />
-                  <input 
-                    type="text" 
-                    placeholder="SEARCH RECEIPTS..." 
-                    value={receiptsSearch}
-                    onChange={e => setReceiptsSearch(e.target.value)}
-                    className="w-full bg-rowina-gray border border-zinc-800 rounded-2xl pl-12 pr-6 py-3 text-xs rowina-mono outline-none"
+              if (selectedReceiptSale) {
+                const matchedClientPhone =
+                  (selectedReceiptSale.customerPhone || '').trim() ||
+                  (selectedReceiptSale.customerName
+                    ? clients.find(c => c.name.trim().toLowerCase() === selectedReceiptSale.customerName!.trim().toLowerCase())?.phone || ''
+                    : '');
+                return (
+                  <ReceiptDetailView
+                    sale={selectedReceiptSale}
+                    product={products.find(p => p.id === selectedReceiptSale.productId)}
+                    store={stores.find(st => st.id === selectedReceiptSale.storeId)}
+                    issuedBy={userProfile?.displayName || userProfile?.email || undefined}
+                    customerPhone={matchedClientPhone}
+                    backLabel="BACK TO RECEIPTS"
+                    formattedDate={safeFormatDate(selectedReceiptSale.date, 'MMMM dd, yyyy')}
+                    f={f}
+                    onBack={() => setSelectedReceiptId('')}
+                    onSendMessage={() => {
+                      const prod = products.find(p => p.id === selectedReceiptSale.productId);
+                      const st = stores.find(s => s.id === selectedReceiptSale.storeId);
+                      const formattedDate = safeFormatDate(selectedReceiptSale.date, 'MMMM dd, yyyy');
+                      setSendMessagePayload({
+                        mode: 'receipt',
+                        title: `Send Receipt ${getReceiptNumber(selectedReceiptSale)}`,
+                        subtitle: `${prod?.name || 'Sold Item'} • ${getReceiptCustomerLabel(selectedReceiptSale)}`,
+                        recipientName: getReceiptCustomerLabel(selectedReceiptSale),
+                        initialPhone: matchedClientPhone,
+                        message: buildReceiptMessage({
+                          sale: selectedReceiptSale,
+                          product: prod,
+                          store: st,
+                          issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                          formattedDate,
+                          f
+                        })
+                      });
+                    }}
                   />
-                </div>
-                <div className="grid gap-4">
-                  {sales
-                    .filter(sale => {
-                      const product = products.find(p => p.id === sale.productId);
-                      return product?.name.toLowerCase().includes(receiptsSearch.toLowerCase()) || sale.paymentMethod.toLowerCase().includes(receiptsSearch.toLowerCase());
-                    })
-                    .sort((a, b) => parseISO(b.date).getTime() - parseISO(a.date).getTime())
-                    .map(sale => {
-                      const product = products.find(p => p.id === sale.productId);
-                      return (
-                        <div key={sale.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center group">
-                          <div>
-                            <p className="rowina-mono text-[8px] text-zinc-500 uppercase mb-1">{format(parseISO(sale.date), 'MMMM dd, yyyy')}</p>
-                            <h4 className="font-bold text-white text-lg">{product?.name || 'Unknown Item'}</h4>
-                            <p className="rowina-mono text-[10px] text-zinc-500 uppercase">METHOD: {sale.paymentMethod} • QTY: {sale.quantity}</p>
-                          </div>
-                          <div className="text-right">
-                            <p className="text-xl font-bold text-rowina-blue">{f(sale.quantity * sale.sellingPrice - sale.discount)}</p>
-                            <button className="rowina-mono text-[8px] font-bold text-zinc-600 mt-2 hover:text-rowina-blue flex items-center gap-1 ml-auto">
-                              <Printer size={10} /> PRINT RECEIPT
-                            </button>
-                          </div>
-                        </div>
-                      );
-                    })}
-                  {sales
-                    .filter(sale => {
-                      const product = products.find(p => p.id === sale.productId);
-                      return product?.name.toLowerCase().includes(receiptsSearch.toLowerCase()) || sale.paymentMethod.toLowerCase().includes(receiptsSearch.toLowerCase());
-                    }).length === 0 && (
+                );
+              }
+
+              return (
+                <>
+                  <div className="flex justify-between items-center">
+                    <h2 className="text-2xl font-bold rowina-title">Business Documents</h2>
+                    <div className="flex gap-2">
+                      <button 
+                        onClick={() => requireAuth(() => {
+                          const todayStr = format(new Date(), 'yyyy-MM-dd');
+                          setQuotationForm(prev => {
+                            const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                            return { ...getDefaultQuotationForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                          });
+                          setIsQuotationModalOpen(true);
+                        })}
+                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-rowina-blue hover:text-black transition-all"
+                      >
+                        NEW QUOTE
+                      </button>
+                      <button 
+                        onClick={() => requireAuth(() => {
+                          const todayStr = format(new Date(), 'yyyy-MM-dd');
+                          setInvoiceForm(prev => {
+                            const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                            return { ...getDefaultInvoiceForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                          });
+                          setIsInvoiceModalOpen(true);
+                        })}
+                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-emerald-500 hover:text-black transition-all"
+                      >
+                        NEW INVOICE
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex gap-4 border-b border-zinc-800 pb-2">
+                     {['RECEIPTS', 'INVOICES', 'QUOTATIONS'].map(sub => (
+                       <button
+                         key={sub}
+                         onClick={() => setDocumentSubTab(sub as any)}
+                         className={cn(
+                           "pb-2 rowina-mono text-[10px] font-bold tracking-widest transition-all px-2",
+                           documentSubTab === sub ? "text-rowina-blue border-b-2 border-rowina-blue" : "text-zinc-500 hover:text-zinc-300"
+                         )}
+                       >
+                         {sub}
+                       </button>
+                     ))}
+                  </div>
+
+                  {documentSubTab === 'RECEIPTS' && (
+                    <div className="space-y-4">
+                      <div className="relative">
+                        <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={16} />
+                        <input 
+                          type="text" 
+                          placeholder="SEARCH RECEIPTS BY ITEM, CUSTOMER, ID, OR METHOD..." 
+                          value={receiptsSearch}
+                          onChange={e => setReceiptsSearch(e.target.value)}
+                          className="w-full bg-rowina-gray border border-zinc-800 rounded-2xl pl-12 pr-6 py-3 text-xs rowina-mono outline-none"
+                        />
+                      </div>
+                      <div className="grid gap-4">
+                        {sales
+                          .filter(sale => {
+                            const q = receiptsSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            const product = products.find(p => p.id === sale.productId);
+                            const customerId = getReceiptCustomerId(sale).toLowerCase();
+                            const customerName = (sale.customerName || '').toLowerCase();
+                            const receiptNo = getReceiptNumber(sale).toLowerCase();
+                            return (
+                              Boolean(product?.name.toLowerCase().includes(q)) ||
+                              sale.paymentMethod.toLowerCase().includes(q) ||
+                              customerId.includes(q) ||
+                              customerName.includes(q) ||
+                              receiptNo.includes(q)
+                            );
+                          })
+                          .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
+                          .map(sale => {
+                            const product = products.find(p => p.id === sale.productId);
+                            const customerId = getReceiptCustomerId(sale);
+                            const customerLabel = getReceiptCustomerLabel(sale);
+                            const receiptNo = getReceiptNumber(sale);
+                            return (
+                              <div
+                                key={sale.id}
+                                onClick={() => setSelectedReceiptId(sale.id)}
+                                className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center group cursor-pointer hover:border-rowina-blue/50 transition-all"
+                              >
+                                <div className="min-w-0 pr-4">
+                                  <div className="flex flex-wrap items-center gap-2 mb-1">
+                                    <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
+                                      {receiptNo}
+                                    </span>
+                                    <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(sale.date, 'MMMM dd, yyyy')}</p>
+                                  </div>
+                                  <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
+                                  <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
+                                    {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
+                                  </p>
+                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">METHOD: {sale.paymentMethod} • QTY: {sale.quantity}</p>
+                                </div>
+                                <div className="text-right shrink-0">
+                                  <p className="text-xl font-bold text-rowina-blue">{f(sale.quantity * sale.sellingPrice - sale.discount)}</p>
+                                  <div className="flex items-center justify-end gap-3 mt-2">
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const st = stores.find(s => s.id === sale.storeId);
+                                        const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
+                                        const matchedPhone =
+                                          (sale.customerPhone || '').trim() ||
+                                          (sale.customerName
+                                            ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
+                                            : '');
+                                        setSendMessagePayload({
+                                          mode: 'receipt',
+                                          title: `Send Receipt ${receiptNo}`,
+                                          subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
+                                          recipientName: customerLabel,
+                                          initialPhone: matchedPhone,
+                                          message: buildReceiptMessage({
+                                            sale,
+                                            product,
+                                            store: st,
+                                            issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                                            formattedDate,
+                                            f
+                                          })
+                                        });
+                                      }}
+                                      className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <MessageCircle size={10} /> SEND
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setSelectedReceiptId(sale.id);
+                                        setTimeout(() => window.print(), 120);
+                                      }}
+                                      className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
+                                    >
+                                      <Printer size={10} /> PRINT RECEIPT
+                                    </button>
+                                  </div>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        {sales
+                          .filter(sale => {
+                            const q = receiptsSearch.trim().toLowerCase();
+                            if (!q) return true;
+                            const product = products.find(p => p.id === sale.productId);
+                            const customerId = getReceiptCustomerId(sale).toLowerCase();
+                            const customerName = (sale.customerName || '').toLowerCase();
+                            const receiptNo = getReceiptNumber(sale).toLowerCase();
+                            return (
+                              Boolean(product?.name.toLowerCase().includes(q)) ||
+                              sale.paymentMethod.toLowerCase().includes(q) ||
+                              customerId.includes(q) ||
+                              customerName.includes(q) ||
+                              receiptNo.includes(q)
+                            );
+                          }).length === 0 && (
                       <EmptyState
                         icon={Printer}
                         title="No Receipts Found"
@@ -6680,12 +7353,12 @@ export default function App() {
               <div className="space-y-4">
                 <div className="grid gap-4">
                   {invoices
-                    .sort((a, b) => parseISO(b.date).getTime() - parseISO(a.date).getTime())
+                    .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
                     .map(inv => (
                       <div key={inv.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
                         <div>
                           <div className="flex items-center gap-2 mb-1">
-                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{format(parseISO(inv.date), 'MMM dd, yyyy')}</p>
+                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(inv.date, 'MMM dd, yyyy')}</p>
                              <span className={cn(
                                "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
                                inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" : 
@@ -6702,12 +7375,40 @@ export default function App() {
                           <div className="flex gap-2 mt-2 justify-end">
                             <button className="p-1 px-2 bg-zinc-800 rounded hover:bg-rowina-blue transition-all"><Printer size={12} /></button>
                             {inv.status !== 'Paid' && (
-                              <button 
-                                onClick={() => handlePayInvoice(inv)}
-                                className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
-                              >
-                                PAY
-                              </button>
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    const matchedClient = clients.find(
+                                      c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
+                                    );
+                                    const st = stores.find(s => s.id === inv.storeId);
+                                    const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
+                                    setSendMessagePayload({
+                                      mode: 'invoice_reminder',
+                                      title: `Invoice Reminder • ${inv.clientName}`,
+                                      subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
+                                      recipientName: inv.clientName,
+                                      initialPhone: matchedClient?.phone || '',
+                                      message: buildInvoiceReminderMessage({
+                                        invoice: inv,
+                                        storeName: st?.name,
+                                        formattedDate,
+                                        f
+                                      })
+                                    });
+                                  }}
+                                  className="p-1 px-2 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold flex items-center gap-1 cursor-pointer"
+                                >
+                                  <MessageCircle size={10} /> REMIND
+                                </button>
+                                <button 
+                                  onClick={() => handlePayInvoice(inv)}
+                                  className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
+                                >
+                                  PAY
+                                </button>
+                              </>
                             )}
                           </div>
                         </div>
@@ -6720,7 +7421,11 @@ export default function App() {
                       description="Generate client invoices to demand pending payments."
                       actionLabel="NEW INVOICE"
                       onAction={() => requireAuth(() => {
-                        setInvoiceForm(prev => ({ ...getDefaultInvoiceForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
+                        const todayStr = format(new Date(), 'yyyy-MM-dd');
+                        setInvoiceForm(prev => {
+                          const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                          return { ...getDefaultInvoiceForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                        });
                         setIsInvoiceModalOpen(true);
                       })}
                     />
@@ -6733,12 +7438,12 @@ export default function App() {
               <div className="space-y-4">
                 <div className="grid gap-4">
                   {quotations
-                    .sort((a, b) => parseISO(b.date).getTime() - parseISO(a.date).getTime())
+                    .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
                     .map(q => (
                       <div key={q.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
                         <div>
                           <div className="flex items-center gap-2 mb-1">
-                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{format(parseISO(q.date), 'MMM dd, yyyy')}</p>
+                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(q.date, 'MMM dd, yyyy')}</p>
                              <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
                                {q.status}
                              </span>
@@ -6769,7 +7474,11 @@ export default function App() {
                       description="Create quotations or price estimates to pitch to prospective clients."
                       actionLabel="NEW QUOTE"
                       onAction={() => requireAuth(() => {
-                        setQuotationForm(prev => ({ ...getDefaultQuotationForm(), ...prev, date: prev.date || format(new Date(), 'yyyy-MM-dd') }));
+                        const todayStr = format(new Date(), 'yyyy-MM-dd');
+                        setQuotationForm(prev => {
+                          const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                          return { ...getDefaultQuotationForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                        });
                         setIsQuotationModalOpen(true);
                       })}
                     />
@@ -6777,6 +7486,9 @@ export default function App() {
                 </div>
               </div>
             )}
+                </>
+              );
+            })()}
           </motion.div>
         )}
 
@@ -6802,21 +7514,57 @@ export default function App() {
               </button>
             </div>
 
-            <div className="relative">
-              <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={18} />
-              <input 
-                type="text" 
-                placeholder="SEARCH CLIENTS..." 
-                value={clientsSearch}
-                onChange={e => setClientsSearch(e.target.value)}
-                className="w-full bg-rowina-gray border border-zinc-800 rounded-3xl pl-12 pr-6 py-4 text-sm focus:border-rowina-blue outline-none transition-all"
-              />
+            <div className="flex flex-col sm:flex-row gap-3">
+              <div className="relative flex-1">
+                <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={18} />
+                <input 
+                  type="text" 
+                  placeholder="SEARCH CLIENTS..." 
+                  value={clientsSearch}
+                  onChange={e => setClientsSearch(e.target.value)}
+                  className="w-full bg-rowina-gray border border-zinc-800 rounded-3xl pl-12 pr-6 py-4 text-sm focus:border-rowina-blue outline-none transition-all"
+                />
+              </div>
+              <div className="flex bg-rowina-gray p-1 rounded-2xl border border-zinc-800 shrink-0 self-start sm:self-stretch items-center">
+                <button
+                  type="button"
+                  onClick={() => setClientsDebtFilter('ALL')}
+                  className={cn(
+                    "px-4 py-2.5 rounded-xl rowina-mono text-[10px] font-bold transition-all cursor-pointer",
+                    clientsDebtFilter === 'ALL' ? "bg-rowina-blue text-black" : "text-zinc-500 hover:text-white"
+                  )}
+                >
+                  ALL ({clients.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setClientsDebtFilter('OWING')}
+                  className={cn(
+                    "px-4 py-2.5 rounded-xl rowina-mono text-[10px] font-bold transition-all cursor-pointer",
+                    clientsDebtFilter === 'OWING' ? "bg-rose-500 text-white" : "text-zinc-500 hover:text-white"
+                  )}
+                >
+                  OWING ({clients.filter(c => (Number(c.totalDebt) || 0) > 0).length})
+                </button>
+              </div>
             </div>
 
             <div className="space-y-4">
               {clients
-                .filter(c => c.name.toLowerCase().includes(clientsSearch.toLowerCase()) || c.phone.includes(clientsSearch))
-                .map(client => (
+                .filter(c => {
+                  const matchesSearch = c.name.toLowerCase().includes(clientsSearch.toLowerCase()) || c.phone.includes(clientsSearch);
+                  const matchesDebt = clientsDebtFilter === 'ALL' || (Number(c.totalDebt) || 0) > 0;
+                  return matchesSearch && matchesDebt;
+                })
+                .map(client => {
+                  const clientCredits = clientTransactions
+                    .filter(t => t.clientId === client.id && t.type === 'CREDIT')
+                    .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''));
+                  const activeStoreName =
+                    stores.find(s => s.id === client.storeId)?.name ||
+                    stores.find(s => s.id === selectedStoreId)?.name ||
+                    stores[0]?.name;
+                  return (
                   <div key={client.id} className="bg-rowina-gray border border-zinc-800 rounded-3xl p-6 hover:border-zinc-700 transition-all">
                     <div className="flex justify-between items-start mb-6">
                       <div className="flex items-center gap-4">
@@ -6836,12 +7584,42 @@ export default function App() {
                       </div>
                     </div>
                     
-                    <div className="flex gap-3 mb-6">
+                    <div className="flex flex-wrap gap-3 mb-6">
                       <button 
                         onClick={() => requireAuth(() => { setSelectedClient(client); setIsClientTransactionModalOpen(true); })}
-                        className="flex-1 bg-zinc-800 hover:bg-zinc-700 text-white py-3 rounded-xl text-[10px] font-bold rowina-mono tracking-widest transition-all flex items-center justify-center gap-2"
+                        className="flex-1 min-w-[140px] bg-zinc-800 hover:bg-zinc-700 text-white py-3 px-4 rounded-xl text-[10px] font-bold rowina-mono tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer"
                       >
                         <CreditCard size={14} /> ADJUST BALANCE
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const buildForTone = (tone: 'friendly' | 'firm') =>
+                            buildDebtReminderMessage({
+                              client,
+                              storeName: activeStoreName,
+                              f,
+                              recentCredits: clientCredits,
+                              tone
+                            });
+                          setSendMessagePayload({
+                            mode: 'debt_reminder',
+                            title: client.totalDebt > 0 ? `Debt Reminder • ${client.name}` : `Message ${client.name}`,
+                            subtitle: client.totalDebt > 0 ? `OUTSTANDING BALANCE: ${f(client.totalDebt)}` : 'NO OUTSTANDING DEBT',
+                            recipientName: client.name,
+                            initialPhone: client.phone,
+                            message: buildForTone('friendly'),
+                            onChangeTone: buildForTone
+                          });
+                        }}
+                        className={cn(
+                          "flex-1 min-w-[160px] py-3 px-4 rounded-xl text-[10px] font-bold rowina-mono tracking-widest transition-all flex items-center justify-center gap-2 cursor-pointer",
+                          client.totalDebt > 0
+                            ? "bg-emerald-500 text-white hover:bg-emerald-600 shadow-lg shadow-emerald-500/20"
+                            : "bg-zinc-800 hover:bg-emerald-500/20 hover:text-emerald-500 text-zinc-300"
+                        )}
+                      >
+                        <MessageSquare size={14} /> {client.totalDebt > 0 ? 'WHATSAPP / SMS REMINDER' : 'MESSAGE CLIENT'}
                       </button>
                       <button 
                         onClick={() => requireAuth(() => {
@@ -6893,7 +7671,8 @@ export default function App() {
                       </div>
                     </div>
                   </div>
-                ))}
+                  );
+                })}
             </div>
           </motion.div>
         )}
@@ -6937,9 +7716,10 @@ export default function App() {
             </div>
 
             {(() => {
-              const daySales = sales.filter(s => s.date === reportDate);
-              const dayExpenses = expenses.filter(e => e.date === reportDate);
-              const dayRestocks = restocks.filter(r => r.date === reportDate);
+              const reportDateKey = normalizeDateKey(reportDate) || format(new Date(), 'yyyy-MM-dd');
+              const daySales = sales.filter(s => normalizeDateKey(s.date) === reportDateKey);
+              const dayExpenses = expenses.filter(e => normalizeDateKey(e.date) === reportDateKey);
+              const dayRestocks = restocks.filter(r => normalizeDateKey(r.date) === reportDateKey);
               
               const revenue = round(daySales.reduce((acc, s) => acc + (s.quantity * s.sellingPrice - s.discount), 0));
               const totalExpenses = round(dayExpenses.reduce((acc, e) => acc + e.amount, 0));
@@ -7010,6 +7790,19 @@ export default function App() {
                       </div>
                     )}
                   </div>
+
+                  {userRole === 'executive' && (
+                    <ProfitMarginHeatmap
+                      products={products}
+                      sales={sales}
+                      reportDate={reportDate}
+                      f={f}
+                      onSelectProduct={(productId) => {
+                        setSelectedProductId(productId);
+                        setActiveTab('store');
+                      }}
+                    />
+                  )}
 
                   <div className="space-y-4">
                     <h3 className="rowina-mono text-[10px] font-bold text-zinc-500 tracking-widest uppercase">Sales Log ({daySales.length})</h3>
@@ -7307,47 +8100,14 @@ export default function App() {
             </div>
 
             <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
-                <div className="flex items-center gap-4 text-rowina-blue">
-                  <Save size={30} />
-                  <div>
-                    <h3 className="text-white font-bold">Auto-Save &amp; Full Backup</h3>
-                    <p className="text-zinc-500 text-xs">
-                      Every item, sale, expense, goal, draft, and preference is automatically saved locally and synced to your account across refreshes.
-                    </p>
-                  </div>
+              <div className="flex items-center gap-4 text-rowina-blue">
+                <Save size={28} />
+                <div>
+                  <h3 className="text-white font-bold">Auto-Save &amp; Full Backup</h3>
+                  <p className="text-zinc-500 text-xs">
+                    All entries, drafts, and preferences auto-save continuously. Export or restore a backup anytime.
+                  </p>
                 </div>
-                <span className="rowina-mono text-[9px] text-emerald-400 uppercase font-bold tracking-widest whitespace-nowrap">
-                  AUTO-SAVE ACTIVE
-                </span>
-              </div>
-
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
-                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Products</p>
-                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{products.length}</p>
-                </div>
-                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
-                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Sales &amp; Expenses</p>
-                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{sales.length + expenses.length}</p>
-                </div>
-                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
-                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Clients &amp; Docs</p>
-                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{clients.length + invoices.length + quotations.length}</p>
-                </div>
-                <div className="bg-rowina-black/70 border border-zinc-800 rounded-2xl p-3.5">
-                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Calendar Goals</p>
-                  <p className="text-lg font-bold text-white tabular-nums mt-0.5">{dailyGoals.length}</p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center justify-between gap-2 text-[10px] rowina-mono text-zinc-500">
-                <span>
-                  LAST AUTO-SAVE: {lastAutoSaveAt ? format(parseISO(lastAutoSaveAt), 'MMM dd, HH:mm:ss') : 'ACTIVE'}
-                </span>
-                <span>
-                  LAST EXPORTED FILE: {lastBackupAt ? format(parseISO(lastBackupAt), 'MMM dd, yyyy HH:mm') : 'NOT EXPORTED YET'}
-                </span>
               </div>
 
               <input
@@ -7395,51 +8155,66 @@ export default function App() {
               <div className="space-y-6">
                 <div className="grid grid-cols-2 gap-4">
                   <button 
-                    onClick={() => setAppLockConfig({ ...appLockConfig, type: 'pin' })}
+                    type="button"
+                    onClick={() => {
+                      setAppLockDraftType('pin');
+                      setAppLockDraftValue('');
+                    }}
                     className={cn(
-                      "py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest transition-all border",
-                      appLockConfig.type === 'pin' ? "bg-rowina-blue text-black border-rowina-blue" : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:border-zinc-600"
+                      "py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest transition-all border cursor-pointer",
+                      appLockDraftType === 'pin' ? "bg-rowina-blue text-black border-rowina-blue" : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:border-zinc-600"
                     )}
                   >
                     PIN LOCK
                   </button>
                   <button 
-                    onClick={() => setAppLockConfig({ ...appLockConfig, type: 'password' })}
+                    type="button"
+                    onClick={() => {
+                      setAppLockDraftType('password');
+                      setAppLockDraftValue('');
+                    }}
                     className={cn(
-                      "py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest transition-all border",
-                      appLockConfig.type === 'password' ? "bg-rowina-blue text-black border-rowina-blue" : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:border-zinc-600"
+                      "py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest transition-all border cursor-pointer",
+                      appLockDraftType === 'password' ? "bg-rowina-blue text-black border-rowina-blue" : "bg-zinc-900 text-zinc-500 border-zinc-800 hover:border-zinc-600"
                     )}
                   >
                     PASSWORD LOCK
                   </button>
                 </div>
 
-                {appLockConfig.type && (
+                {appLockDraftType && (
                   <div className="space-y-4 animate-in fade-in slide-in-from-top-4">
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2 uppercase">
-                        SET NEW {appLockConfig.type === 'pin' ? '4-DIGIT PIN' : 'PASSWORD'}
+                        SET NEW {appLockDraftType === 'pin' ? '4-DIGIT PIN' : 'PASSWORD'}
                       </label>
                       <input 
-                        type={appLockConfig.type === 'pin' ? 'number' : 'password'}
-                        placeholder={appLockConfig.type === 'pin' ? '0000' : '••••••••'}
-                        value={appLockConfig.value || ''}
-                        onChange={e => setAppLockConfig({ ...appLockConfig, value: e.target.value })}
+                        type="password"
+                        inputMode={appLockDraftType === 'pin' ? 'numeric' : 'text'}
+                        placeholder={appLockConfig.configured ? 'ENTER NEW PASSCODE TO UPDATE' : (appLockDraftType === 'pin' ? '0000' : '••••••••')}
+                        value={appLockDraftValue}
+                        onChange={e => setAppLockDraftValue(e.target.value)}
                         className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none transition-all"
                       />
                     </div>
+                    <button
+                      type="button"
+                      disabled={isSavingAppLock || !appLockDraftValue.trim()}
+                      onClick={handleSaveAppLock}
+                      className="w-full py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase rowina-pill-active transition-all disabled:opacity-50 cursor-pointer"
+                    >
+                      {isSavingAppLock ? 'SAVING LOCK...' : 'SAVE APP LOCK'}
+                    </button>
                     <p className="text-[10px] text-zinc-500 italic px-2">
-                      * This lock is stored locally on this device. You will still need to log in with your account if you clear your browser data.
+                      * Your passcode is hashed and verified securely on the backend server.
                     </p>
                   </div>
                 )}
 
                 <button 
-                  onClick={() => {
-                    setAppLockConfig({ type: null, value: null });
-                    setIsAppLocked(false);
-                  }}
-                  className="w-full py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest text-rose-500 border border-rose-500/20 hover:bg-rose-500/10 transition-all"
+                  type="button"
+                  onClick={handleDisableAppLock}
+                  className="w-full py-4 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest text-rose-500 border border-rose-500/20 hover:bg-rose-500/10 transition-all cursor-pointer"
                 >
                   DISABLE APP LOCK
                 </button>
@@ -7581,19 +8356,13 @@ export default function App() {
                           </span>
                         </div>
                         <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">{member.email}</p>
-                        {member.tempPassword && (
-                          <div className="flex items-center gap-1 mt-1">
-                            <span className="rowina-mono text-[8px] text-zinc-500 uppercase tracking-tighter">PWD:</span>
-                            <span className="rowina-mono text-[8px] text-rowina-blue/70 uppercase"> {member.tempPassword}</span>
-                          </div>
-                        )}
                         <div className="flex flex-wrap gap-1 mt-1.5">
                           <button 
                             type="button"
                             onClick={async () => {
                               try {
                                 const newRole: UserRole = member.role === 'executive' ? 'employee' : 'executive';
-                                await updateDoc(doc(db, 'users', member.id), { role: newRole });
+                                await updateDoc(doc(db, 'users', member.id), { role: newRole, tempPassword: deleteField() });
                                 setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
                                 setGlobalSuccess(`${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`);
                               } catch (err) {
@@ -7636,7 +8405,7 @@ export default function App() {
                             role: member.role || 'employee', 
                             displayName: member.displayName || '',
                             assignedStoreIds: member.assignedStoreIds || [],
-                            tempPassword: member.tempPassword || ''
+                            tempPassword: ''
                           });
                           setIsStaffModalOpen(true);
                         }}
@@ -7761,98 +8530,38 @@ export default function App() {
             exit={{ opacity: 0, y: -10 }}
             className="space-y-8"
           >
-            <div className="space-y-2">
-              <h2 className="text-2xl font-bold rowina-title">User Intelligence Guide</h2>
-              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Operational Manual & Tutorials</p>
-            </div>
-
-            <div className="grid grid-cols-1 gap-6">
-              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-                <div className="flex items-center gap-4 text-rowina-blue">
-                  <TrendingUp size={32} />
-                  <h3 className="text-xl font-bold text-white uppercase tracking-tight">Portfolio & Analytics</h3>
-                </div>
-                <div className="space-y-4 text-sm text-zinc-400 leading-relaxed">
-                  <p>
-                    The <span className="text-white font-bold">Portfolio</span> tab provides a high-level overview of your business performance. 
-                    Track revenue, expenses, and net profit in real-time.
-                  </p>
-                  <ul className="list-disc list-inside space-y-2 ml-2">
-                    <li><span className="text-zinc-200">Time Periods:</span> Switch between Daily, Weekly, Monthly, and Yearly views.</li>
-                    <li><span className="text-zinc-200">Trends:</span> Monitor percentage changes compared to previous periods.</li>
-                    <li><span className="text-zinc-200">Visualizations:</span> Analyze sales vs. expenses charts to identify patterns.</li>
-                  </ul>
-                </div>
-              </div>
-
-              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-                <div className="flex items-center gap-4 text-emerald-500">
-                  <ShoppingCart size={32} />
-                  <h3 className="text-xl font-bold text-white uppercase tracking-tight">Store Management</h3>
-                </div>
-                <div className="space-y-4 text-sm text-zinc-400 leading-relaxed">
-                  <p>
-                    Manage your inventory and record sales in the <span className="text-white font-bold">Store</span> tab.
-                  </p>
-                  <ul className="list-disc list-inside space-y-2 ml-2">
-                    <li><span className="text-zinc-200">Inventory:</span> Add products with buying/selling prices and stock levels.</li>
-                    <li><span className="text-zinc-200">Record Sales:</span> Quickly log sales. Stock levels update automatically.</li>
-                    <li><span className="text-zinc-200">Restocking:</span> Log restock entries to maintain accurate inventory counts.</li>
-                  </ul>
-                </div>
-              </div>
-
-              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-                <div className="flex items-center gap-4 text-amber-500">
-                  <Users size={32} />
-                  <h3 className="text-xl font-bold text-white uppercase tracking-tight">Client Ledger</h3>
-                </div>
-                <div className="space-y-4 text-sm text-zinc-400 leading-relaxed">
-                  <p>
-                    Track client debts and payments in the <span className="text-white font-bold">Clients</span> tab.
-                  </p>
-                  <ul className="list-disc list-inside space-y-2 ml-2">
-                    <li><span className="text-zinc-200">Debt Tracking:</span> Record credits (debts) and payments for each client.</li>
-                    <li><span className="text-zinc-200">History:</span> View a detailed ledger of all transactions per client.</li>
-                    <li><span className="text-zinc-200">Search:</span> Quickly find clients by name or phone number.</li>
-                  </ul>
-                </div>
-              </div>
-
-              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-                <div className="flex items-center gap-4 text-rose-500">
-                  <Bell size={32} />
-                  <h3 className="text-xl font-bold text-white uppercase tracking-tight">Alert Command</h3>
-                </div>
-                <div className="space-y-4 text-sm text-zinc-400 leading-relaxed">
-                  <p>
-                    Set up automated surveillance rules in the <span className="text-white font-bold">Alerts</span> tab (Executive only).
-                  </p>
-                  <ul className="list-disc list-inside space-y-2 ml-2">
-                    <li><span className="text-zinc-200">Low Stock:</span> Get notified when a product falls below a certain quantity.</li>
-                    <li><span className="text-zinc-200">Sales Targets:</span> Celebrate when you reach specific revenue milestones.</li>
-                    <li><span className="text-zinc-200">Profit Margins:</span> Monitor if your margins drop below your goals.</li>
-                  </ul>
-                </div>
-              </div>
-
-              <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
-                <div className="flex items-center gap-4 text-indigo-500">
-                  <Shield size={32} />
-                  <h3 className="text-xl font-bold text-white uppercase tracking-tight">Security & Access</h3>
-                </div>
-                <div className="space-y-4 text-sm text-zinc-400 leading-relaxed">
-                  <p>
-                    Protect your data and manage your team.
-                  </p>
-                  <ul className="list-disc list-inside space-y-2 ml-2">
-                    <li><span className="text-zinc-200">App Lock:</span> Set a local PIN or password in the <span className="text-white font-bold">Security</span> tab.</li>
-                    <li><span className="text-zinc-200">Staff Roles:</span> Assign 'Employee' or 'Executive' roles to control access.</li>
-                    <li><span className="text-zinc-200">Multi-Store:</span> Executives can manage multiple store locations independently.</li>
-                  </ul>
-                </div>
-              </div>
-            </div>
+            <HelpTutorialsHub
+              userRole={userRole}
+              completedModuleIds={tutorialCompletedIds}
+              onStartTourFromModule={(moduleId) => {
+                closeAllModals();
+                setTutorialModuleId(moduleId);
+                setTutorialStepIndex(0);
+                setIsTutorialOpen(true);
+              }}
+              onToggleComplete={(moduleId, complete) => {
+                setTutorialCompletedIds((prev) => {
+                  const shouldComplete = complete !== undefined ? complete : !prev.includes(moduleId);
+                  if (shouldComplete) {
+                    return prev.includes(moduleId) ? prev : [...prev, moduleId];
+                  }
+                  return prev.filter((id) => id !== moduleId);
+                });
+              }}
+              onResetProgress={() => {
+                setTutorialCompletedIds([]);
+                setTutorialModuleId('portfolio');
+                setTutorialStepIndex(0);
+              }}
+              onJumpToFeature={(tab: TutorialTargetTab) => {
+                if (tab === 'portfolio') setIsPortfolioBreakdownOpen(false);
+                if (['alerts', 'stores', 'security'].includes(tab)) {
+                  requireAuth(() => setActiveTab(tab));
+                } else {
+                  setActiveTab(tab);
+                }
+              }}
+            />
 
             <div className="bg-rowina-blue/10 border border-rowina-blue/20 p-8 rounded-[40px] text-center space-y-4">
               <HelpCircle className="mx-auto text-rowina-blue" size={48} />
@@ -7967,22 +8676,7 @@ export default function App() {
                                 message: isTrial 
                                   ? "Start your 1-month free trial of Rowina Basic? No charges today."
                                   : `Activate Basic infrastructure for UGX ${price.toLocaleString()}?`,
-                                onConfirm: async () => {
-                                    setConfirmModal(prev => ({ ...prev, isOpen: false }));
-                                    try {
-                                        setIsSubmitting(true);
-                                        const userRef = doc(db, 'users', user!.uid);
-                                        await updateDoc(userRef, { 
-                                          plan: 'Basic',
-                                          hasSubscribed: true 
-                                        });
-                                        setUserProfile(prev => prev ? { ...prev, plan: 'Basic', hasSubscribed: true } : null);
-                                    } catch (err) {
-                                        setGlobalError("GATEWAY TEMPORARILY OFFLINE...");
-                                    } finally {
-                                        setIsSubmitting(false);
-                                    }
-                                }
+                                onConfirm: () => handleActivateSubscription('Basic')
                             });
                         }}
                         className="w-full bg-[#FFD2D7] text-black py-4 rounded-full font-bold text-sm tracking-tight transition-transform active:scale-95 mt-6"
@@ -8070,22 +8764,7 @@ export default function App() {
                                 message: isTrial 
                                   ? "Start your 1-month free trial of Rowina Pro? Unlock everything for $0."
                                   : `Unlock the full enterprise suite for UGX ${price.toLocaleString()}?`,
-                                onConfirm: async () => {
-                                    setConfirmModal(prev => ({ ...prev, isOpen: false }));
-                                    try {
-                                        setIsSubmitting(true);
-                                        const userRef = doc(db, 'users', user!.uid);
-                                        await updateDoc(userRef, { 
-                                          plan: 'Pro',
-                                          hasSubscribed: true
-                                        });
-                                        setUserProfile(prev => prev ? { ...prev, plan: 'Pro', hasSubscribed: true } : null);
-                                    } catch (err) {
-                                        setGlobalError("ENTERPRISE ENCRYPTION LOADING...");
-                                    } finally {
-                                        setIsSubmitting(false);
-                                    }
-                                }
+                                onConfirm: () => handleActivateSubscription('Pro')
                             });
                         }}
                         className="w-full bg-rowina-blue text-black py-4 rounded-full font-bold text-sm tracking-tight transition-transform active:scale-95 mt-6 shadow-lg shadow-rowina-blue/10"
@@ -8437,7 +9116,7 @@ export default function App() {
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">ASSIGN LOGIN PASSWORD</label>
-                      <input type="text" placeholder="STAFF PASSWORD (MIN 6 CHARS)" value={staffForm.tempPassword || ''} onChange={e => setStaffForm({ ...staffForm, tempPassword: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none font-mono" />
+                      <input type="password" placeholder="STAFF PASSWORD (MIN 6 CHARS)" value={staffForm.tempPassword || ''} onChange={e => setStaffForm({ ...staffForm, tempPassword: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none font-mono" />
                       <p className="text-[8px] text-zinc-600 px-2 uppercase tracking-tight">Optional temporary login password (min 6 characters) for staff first-time sign-in.</p>
                     </div>
                     <div className="space-y-2">
@@ -8824,20 +9503,7 @@ export default function App() {
                 {isSaleModalOpen && (
                   <>
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between px-2">
-                        <label className="text-[10px] rowina-mono text-zinc-500">TARGET STOCK</label>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            closeAllModals();
-                            setQrScannerMode('sale');
-                            setIsQrScannerOpen(true);
-                          }}
-                          className="inline-flex items-center gap-1.5 text-[9px] rowina-mono font-bold text-rowina-blue hover:underline cursor-pointer"
-                        >
-                          <QrCode size={12} /> SCAN QR LABEL
-                        </button>
-                      </div>
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">TARGET STOCK</label>
                       <div className="relative">
                         <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={14} />
                         <input 
@@ -8904,6 +9570,58 @@ export default function App() {
                       </div>
                     </div>
                     <div className="space-y-2">
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">CUSTOMER NAME (OPTIONAL)</label>
+                      <input
+                        type="text"
+                        list="rowina-sale-customers"
+                        placeholder="ENTER NAME OR LEAVE BLANK FOR RANDOM ID"
+                        value={saleForm.customerName ?? ''}
+                        onChange={e => {
+                          const nextName = e.target.value;
+                          const matched = clients.find(
+                            c => c.name.trim().toLowerCase() === nextName.trim().toLowerCase()
+                          );
+                          setSaleForm(prev => ({
+                            ...prev,
+                            customerName: nextName,
+                            customerPhone: matched && matched.phone && matched.phone !== 'N/A' && !(prev.customerPhone || '').trim()
+                              ? matched.phone
+                              : prev.customerPhone
+                          }));
+                        }}
+                        maxLength={120}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none"
+                      />
+                      <datalist id="rowina-sale-customers">
+                        {clients.map(c => (
+                          <option key={c.id} value={c.name} />
+                        ))}
+                      </datalist>
+                      <p className="text-[8px] rowina-mono text-zinc-500 ml-2">
+                        A RANDOM CUSTOMER ID IS AUTO-GENERATED FOR EVERY RECEIPT EVEN IF NAME IS BLANK
+                      </p>
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">CUSTOMER PHONE (OPTIONAL • FOR WHATSAPP / SMS)</label>
+                      <input
+                        type="tel"
+                        placeholder="e.g. 0772123456 or +256772123456"
+                        value={saleForm.customerPhone ?? ''}
+                        onChange={e => setSaleForm({ ...saleForm, customerPhone: e.target.value })}
+                        maxLength={32}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none"
+                      />
+                    </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">SALE DATE</label>
+                      <input
+                        type="date"
+                        value={normalizeDateKey(saleForm.date) || format(new Date(), 'yyyy-MM-dd')}
+                        onChange={e => setSaleForm({ ...saleForm, date: e.target.value })}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none rowina-mono"
+                      />
+                    </div>
+                    <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">PAYMENT METHOD</label>
                       <div className="grid grid-cols-3 gap-2">
                         {(['Cash', 'Credit', 'Mobile Money Transfer', 'Cheque', 'Bank'] as PaymentMethod[]).map(method => (
@@ -8940,20 +9658,7 @@ export default function App() {
                 {isRestockModalOpen && (
                   <>
                     <div className="space-y-2">
-                      <div className="flex items-center justify-between px-2">
-                        <label className="text-[10px] rowina-mono text-zinc-500">TARGET STOCK</label>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            closeAllModals();
-                            setQrScannerMode('restock');
-                            setIsQrScannerOpen(true);
-                          }}
-                          className="inline-flex items-center gap-1.5 text-[9px] rowina-mono font-bold text-emerald-500 hover:underline cursor-pointer"
-                        >
-                          <QrCode size={12} /> SCAN QR LABEL
-                        </button>
-                      </div>
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">TARGET STOCK</label>
                       <div className="relative">
                         <Search className="absolute left-4 top-1/2 -translate-y-1/2 text-zinc-500" size={14} />
                         <input 
@@ -9016,6 +9721,15 @@ export default function App() {
                         />
                       </div>
                     </div>
+                    <div className="space-y-2">
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">RESTOCK DATE</label>
+                      <input
+                        type="date"
+                        value={normalizeDateKey(restockForm.date) || format(new Date(), 'yyyy-MM-dd')}
+                        onChange={e => setRestockForm({ ...restockForm, date: e.target.value })}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-emerald-500 outline-none rowina-mono"
+                      />
+                    </div>
                     <button 
                       type="button"
                       onClick={handleAddRestock} 
@@ -9032,6 +9746,15 @@ export default function App() {
 
                 {isExpenseModalOpen && (
                   <>
+                    <div className="space-y-2">
+                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">EXPENSE DATE</label>
+                      <input
+                        type="date"
+                        value={normalizeDateKey(expenseForm.date) || format(new Date(), 'yyyy-MM-dd')}
+                        onChange={e => setExpenseForm({ ...expenseForm, date: e.target.value })}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none rowina-mono"
+                      />
+                    </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">CATEGORY</label>
                       <select 
@@ -9133,20 +9856,59 @@ export default function App() {
         onImport={handleImportCsvStock}
       />
 
-      <QrScannerModal
-        isOpen={isQrScannerOpen}
-        initialMode={qrScannerMode}
-        products={products}
-        onClose={() => setIsQrScannerOpen(false)}
-        onProductMatched={handleQrProductMatched}
-      />
-
-      <QrLabelSheetModal
-        isOpen={isQrLabelSheetOpen}
-        onClose={() => setIsQrLabelSheetOpen(false)}
-        products={products}
-        f={f}
-        storeName={selectedStoreId === 'ALL' ? 'All Stores' : stores.find(s => s.id === selectedStoreId)?.name}
+      <InteractiveTutorialModal
+        isOpen={isTutorialOpen}
+        isMandatory={isMandatoryFirstTimeTour}
+        userRole={userRole}
+        activeModuleId={tutorialModuleId}
+        activeStepIndex={tutorialStepIndex}
+        completedModuleIds={tutorialCompletedIds}
+        onClose={() => {
+          if (!isMandatoryFirstTimeTour) {
+            setIsTutorialOpen(false);
+          }
+        }}
+        onCompleteMandatoryTour={async () => {
+          const allVisibleIds = TUTORIAL_MODULES
+            .filter((m) => userRole === 'executive' || !m.executiveOnly)
+            .map((m) => m.id);
+          setTutorialCompletedIds(allVisibleIds);
+          setIsTutorialOpen(false);
+          setActiveTab('portfolio');
+          setIsPortfolioBreakdownOpen(false);
+          if (user?.uid) {
+            setUserProfile((prev) => (prev ? { ...prev, tutorialCompleted: true } : prev));
+            try {
+              await updateDoc(doc(db, 'users', user.uid), { tutorialCompleted: true });
+            } catch (err) {
+              console.warn('Failed to persist tutorial completion:', err);
+            }
+          }
+        }}
+        onSelectModule={(moduleId, stepIdx = 0) => {
+          setTutorialModuleId(moduleId);
+          setTutorialStepIndex(stepIdx);
+        }}
+        onSelectStep={(stepIdx) => setTutorialStepIndex(stepIdx)}
+        onToggleComplete={(moduleId, complete) => {
+          setTutorialCompletedIds((prev) => {
+            const shouldComplete = complete !== undefined ? complete : !prev.includes(moduleId);
+            if (shouldComplete) {
+              return prev.includes(moduleId) ? prev : [...prev, moduleId];
+            }
+            return prev.filter((id) => id !== moduleId);
+          });
+        }}
+        onJumpToFeature={(tab, moduleId) => {
+          setTutorialModuleId(moduleId);
+          setIsTutorialOpen(false);
+          if (tab === 'portfolio') setIsPortfolioBreakdownOpen(false);
+          if (['alerts', 'stores', 'security'].includes(tab)) {
+            requireAuth(() => setActiveTab(tab));
+          } else {
+            setActiveTab(tab);
+          }
+        }}
       />
 
       {/* Confirmation Modal */}
@@ -9194,6 +9956,18 @@ export default function App() {
           </div>
         )}
       </AnimatePresence>
+
+      <SendMessageModal
+        isOpen={Boolean(sendMessagePayload)}
+        payload={sendMessagePayload}
+        clients={clients}
+        onClose={() => setSendMessagePayload(null)}
+        onConfirmed={(result) =>
+          setGlobalSuccess(
+            `${result.channel === 'whatsapp' ? 'WhatsApp' : 'SMS'} message confirmed for ${result.recipient} (${result.logId}).`
+          )
+        }
+      />
     </div>
   );
 }
