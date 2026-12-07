@@ -100,7 +100,7 @@ import {
   isValid
 } from 'date-fns';
 import { Product, Sale, Expense, ExpenseCategory, PaymentMethod, AlertRule, TriggeredAlert, AlertType, Restock, UserRole, Client, ClientTransaction, Store, UserProfile, Quotation, Invoice, DocumentItem, DailySalesGoal } from './types';
-import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES } from './lib/utils';
+import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES, getAdaptiveFigureSize } from './lib/utils';
 import { auth, db } from './firebase';
 import CsvStockImportModal from './components/CsvStockImportModal';
 import { CsvPreviewRow } from './lib/csvStockImport';
@@ -459,20 +459,23 @@ const StatCard = ({
   const isGood = inverse ? !isPositive : isPositive;
   
   return (
-    <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] flex flex-col justify-between">
-      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">{label}</p>
-      <div className="mt-2">
+    <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between">
+      <div className="flex items-center justify-between gap-2 min-w-0">
+        <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">{label}</p>
+        <div className={cn(
+          "flex items-center gap-0.5 rowina-mono text-[10px] font-bold shrink-0",
+          isGood ? "text-emerald-500" : "text-rose-500"
+        )}>
+          {isPositive ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+          {Math.abs(trend).toFixed(0)}%
+        </div>
+      </div>
+      <div className="mt-3 min-w-0">
         <p className={cn(
-          "text-3xl sm:text-4xl font-bold tracking-tight",
+          getAdaptiveFigureSize(value, 'stat'),
+          "font-bold tracking-tight tabular-nums leading-tight break-words",
           highlight === "emerald" ? "text-emerald-500" : highlight === "rose" ? "text-rose-500" : "text-white"
         )}>{value}</p>
-      </div>
-      <div className={cn(
-        "absolute bottom-5 right-6 flex items-center gap-1 rowina-mono text-[10px] font-bold",
-        isGood ? "text-emerald-500" : "text-rose-500"
-      )}>
-        {isPositive ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
-        {Math.abs(trend).toFixed(0)}%
       </div>
     </div>
   );
@@ -770,6 +773,18 @@ export default function App() {
     const saved = safeStorage.get('rowina_doc_subtab', 'RECEIPTS');
     return saved === 'INVOICES' || saved === 'QUOTATIONS' ? saved : 'RECEIPTS';
   });
+  const [documentsDateFilter, setDocumentsDateFilter] = useState<string>(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    const savedDay = safeStorage.get('rowina_documents_date_day', '');
+    const savedFilter = safeStorage.get('rowina_documents_date_filter', todayStr);
+    if (savedDay !== todayStr) {
+      safeStorage.set('rowina_documents_date_day', todayStr);
+      safeStorage.set('rowina_documents_date_filter', todayStr);
+      return todayStr;
+    }
+    return normalizeDateKey(savedFilter) || todayStr;
+  });
+  const [expandedDocDays, setExpandedDocDays] = useState<Record<string, boolean>>({});
   const [timePeriod, setTimePeriod] = useState<TimePeriod>(() => {
     const saved = safeStorage.get('rowina_time_period', 'daily');
     return saved === 'weekly' || saved === 'monthly' || saved === 'yearly' ? saved : 'daily';
@@ -781,7 +796,11 @@ export default function App() {
   });
   const [userProfile, setUserProfile] = useState<UserProfile | null>(() => initialCache.userProfile ?? null);
   const [userRole, setUserRole] = useState<UserRole>(() => initialCache.userProfile?.role || (initialGuestMode ? 'executive' : 'employee'));
-  const [currencyCode, setCurrencyCode] = useState(() => safeStorage.get('rowina_currency', 'USD'));
+  const [currencyCode, setCurrencyCode] = useState(() =>
+    safeStorage.get('rowina_currency_user_selected') === 'true'
+      ? safeStorage.get('rowina_currency', 'UGX')
+      : 'UGX'
+  );
   const [dailySalesGoal, setDailySalesGoal] = useState<string>(() => safeStorage.get('rowina_daily_sales_goal', ''));
   const [dailyGoals, setDailyGoals] = useState<DailySalesGoal[]>(() => {
     const localGoals = safeStorage.getJSON<DailySalesGoal[]>('rowina_daily_sales_goals', []);
@@ -1184,6 +1203,12 @@ export default function App() {
   }, [receiptsSearch]);
 
   useEffect(() => {
+    const todayStr = format(new Date(), 'yyyy-MM-dd');
+    safeStorage.set('rowina_documents_date_day', todayStr);
+    safeStorage.set('rowina_documents_date_filter', documentsDateFilter);
+  }, [documentsDateFilter]);
+
+  useEffect(() => {
     safeStorage.set('rowina_search_clients', clientsSearch);
   }, [clientsSearch]);
 
@@ -1343,8 +1368,8 @@ export default function App() {
   };
 
   const requireAuth = (action: () => void) => {
-    if (!user && !isGuestMode) {
-      setAuthMode('signup');
+    if (!user) {
+      setAuthMode('login');
       setShowAuthScreen(true);
       return;
     }
@@ -1382,7 +1407,7 @@ export default function App() {
     }
     setLoginError(null);
     setShowAuthScreen(false);
-    setGlobalSuccess('Guest Mode active — workspace data saves locally on this device.');
+    setGlobalSuccess('Guest Mode active — browse the dashboard. Sign in to record entries.');
   };
 
   const getDayStats = (date: Date) => {
@@ -1753,6 +1778,11 @@ export default function App() {
   }, [accountOwnerId, user?.uid]);
 
   const handleUploadBusinessLogo = async (file: File) => {
+    if (!user) {
+      setAuthMode('login');
+      setShowAuthScreen(true);
+      return;
+    }
     if (!canManageBusinessLogo) {
       setGlobalError('Business logo upload is restricted to executives.');
       return;
@@ -1771,6 +1801,11 @@ export default function App() {
   };
 
   const handleRemoveBusinessLogo = () => {
+    if (!user) {
+      setAuthMode('login');
+      setShowAuthScreen(true);
+      return;
+    }
     if (!canManageBusinessLogo) {
       setGlobalError('Business logo management is restricted to executives.');
       return;
@@ -2179,6 +2214,11 @@ export default function App() {
   }, [selectedDate, selectedStoreId]);
 
   const saveDailyGoalToCalendar = async (dateStr: string, amountStr: string, allowClear = false) => {
+    if (!user) {
+      setAuthMode('login');
+      setShowAuthScreen(true);
+      return;
+    }
     if (isSavingGoal) return;
     const trimmed = amountStr.trim();
     if (trimmed === '' && !allowClear) {
@@ -2364,7 +2404,10 @@ export default function App() {
           try {
             const prefs = parsed?.preferences;
             if (prefs && typeof prefs === 'object') {
-              if (typeof prefs.currencyCode === 'string' && prefs.currencyCode.length <= 10) setCurrencyCode(prefs.currencyCode);
+              if (typeof prefs.currencyCode === 'string' && prefs.currencyCode.length <= 10) {
+                safeStorage.set('rowina_currency_user_selected', 'true');
+                setCurrencyCode(prefs.currencyCode);
+              }
               if (prefs.theme === 'light' || prefs.theme === 'dark') setTheme(prefs.theme);
               if (typeof prefs.dailySalesGoal === 'string' && prefs.dailySalesGoal.length <= 32) setDailySalesGoal(prefs.dailySalesGoal);
               if (typeof prefs.selectedStoreId === 'string' && prefs.selectedStoreId.length <= 128) setSelectedStoreId(prefs.selectedStoreId);
@@ -4014,6 +4057,11 @@ export default function App() {
   };
 
   const handleConvertQuotationToInvoice = async (quotation: Quotation) => {
+    if (!user) {
+      setAuthMode('login');
+      setShowAuthScreen(true);
+      return;
+    }
     if (isSubmitting) return;
     setIsSubmitting(true);
     try {
@@ -4110,6 +4158,11 @@ export default function App() {
   };
 
   const handlePayInvoice = async (invoice: Invoice) => {
+    if (!user) {
+      setAuthMode('login');
+      setShowAuthScreen(true);
+      return;
+    }
     if (isSubmitting) return;
     setIsSubmitting(true);
     try {
@@ -5857,6 +5910,7 @@ export default function App() {
           onClick={handleInstallClick}
           className="fixed bottom-24 right-6 z-50 bg-rowina-blue text-black px-6 py-4 rounded-full font-bold rowina-mono text-xs tracking-widest shadow-2xl shadow-rowina-blue/20 flex items-center gap-3 hover:scale-105 transition-all active:scale-95"
         >
+          <img src="/pwa-192x192.png" alt="" className="w-6 h-6 rounded-lg object-cover" />
           <Download size={18} />
           INSTALL ROWINA SALES
         </motion.button>
@@ -5904,7 +5958,10 @@ export default function App() {
               </div>
               <select 
                 value={currencyCode}
-                onChange={(e) => setCurrencyCode(e.target.value)}
+                onChange={(e) => {
+                  safeStorage.set('rowina_currency_user_selected', 'true');
+                  setCurrencyCode(e.target.value);
+                }}
                 className="bg-zinc-900 border border-zinc-800 rounded-full px-3 py-1 text-[8px] rowina-mono text-zinc-300 focus:outline-none focus:border-rowina-blue transition-all appearance-none cursor-pointer text-center"
               >
                 {EAST_AFRICAN_CURRENCIES.map(c => (
@@ -5964,7 +6021,7 @@ export default function App() {
               </button>
             ) : (
               <button 
-                onClick={() => setShowAuthScreen(true)}
+                onClick={() => { setAuthMode('login'); setShowAuthScreen(true); }}
                 className="w-12 h-12 rounded-full border border-zinc-800 flex items-center justify-center text-rowina-blue border-rowina-blue animate-pulse transition-all"
                 title="Login"
               >
@@ -6270,17 +6327,19 @@ export default function App() {
                     trend={stats.trends.netProfit}
                     highlight={stats.current.netProfit >= 0 ? "emerald" : "rose"}
                   />
-                  <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] flex flex-col justify-between sm:col-span-2 lg:col-span-1">
-                    <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Profit Margin</p>
-                    <div className="mt-2">
-                      <p className="text-3xl sm:text-4xl font-bold tracking-tight text-white">{stats.current.margin.toFixed(1)}%</p>
+                  <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between sm:col-span-2 lg:col-span-1">
+                    <div className="flex items-center justify-between gap-2 min-w-0">
+                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Profit Margin</p>
+                      <div className={cn(
+                        "flex items-center gap-0.5 rowina-mono text-[10px] font-bold shrink-0",
+                        stats.trends.margin >= 0 ? "text-emerald-500" : "text-rose-500"
+                      )}>
+                        {stats.trends.margin >= 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
+                        {Math.abs(stats.trends.margin).toFixed(1)}%
+                      </div>
                     </div>
-                    <div className={cn(
-                      "absolute bottom-5 right-6 flex items-center gap-1 rowina-mono text-[10px] font-bold",
-                      stats.trends.margin >= 0 ? "text-emerald-500" : "text-rose-500"
-                    )}>
-                      {stats.trends.margin >= 0 ? <ArrowUpRight size={12} /> : <ArrowDownRight size={12} />}
-                      {Math.abs(stats.trends.margin).toFixed(1)}%
+                    <div className="mt-3 min-w-0">
+                      <p className="text-2xl sm:text-3xl lg:text-[28px] font-bold tracking-tight tabular-nums leading-tight text-white">{stats.current.margin.toFixed(1)}%</p>
                     </div>
                   </div>
                 </>
@@ -6643,35 +6702,36 @@ export default function App() {
                         </p>
                       </div>
                       {isLimitedBreakdownView ? (
-                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
-                          <div>
+                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end min-w-0">
+                          <div className="min-w-0">
                             <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Period Revenue</p>
-                            <p className="text-xl sm:text-2xl font-bold leading-tight text-rowina-blue">
+                            <p className={cn(getAdaptiveFigureSize(f(stats.current.revenue), 'breakdown'), "font-bold leading-tight tabular-nums text-rowina-blue")}>
                               {f(stats.current.revenue)}
                             </p>
                           </div>
-                          <div className="pl-4 border-l border-zinc-800 text-right">
+                          <div className="pl-4 border-l border-zinc-800 text-right shrink-0">
                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Expenses</p>
-                            <p className="text-xs font-bold rowina-mono text-white">
+                            <p className="text-xs font-bold rowina-mono tabular-nums text-white">
                               {f(stats.current.totalExpenses)}
                             </p>
                           </div>
                         </div>
                       ) : (
-                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
-                          <div>
+                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end min-w-0">
+                          <div className="min-w-0">
                             <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Net Profit</p>
                             <p className={cn(
-                              "text-xl sm:text-2xl font-bold leading-tight",
+                              getAdaptiveFigureSize(f(stats.current.netProfit), 'breakdown'),
+                              "font-bold leading-tight tabular-nums",
                               stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
                             )}>
                               {f(stats.current.netProfit)}
                             </p>
                           </div>
-                          <div className="pl-4 border-l border-zinc-800 text-right">
+                          <div className="pl-4 border-l border-zinc-800 text-right shrink-0">
                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
                             <p className={cn(
-                              "text-xs font-bold rowina-mono",
+                              "text-xs font-bold rowina-mono tabular-nums",
                               stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
                             )}>
                               {stats.current.margin.toFixed(1)}%
@@ -6684,17 +6744,17 @@ export default function App() {
                     {/* Detailed Breakdown Grid: Total Revenue, Total Expenses (+ Net Profit for Executive/Guest) */}
                     <div className={cn("grid grid-cols-1 gap-4", isLimitedBreakdownView ? "lg:grid-cols-2" : "lg:grid-cols-3")}>
                       {/* Total Revenue */}
-                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5 min-w-0 overflow-hidden">
                         <div className="space-y-5">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
+                          <div className="flex items-start justify-between gap-2 min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Revenue</p>
-                              <p className="text-2xl sm:text-3xl font-bold text-rowina-blue mt-1 break-all">
+                              <p className={cn(getAdaptiveFigureSize(f(stats.current.revenue), 'breakdown'), "font-bold text-rowina-blue mt-1 tabular-nums leading-tight break-words")}>
                                 {f(stats.current.revenue)}
                               </p>
                             </div>
                             <span className={cn(
-                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
                               stats.trends.revenue >= 0
                                 ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
                                 : "text-rose-500 border-rose-500/30 bg-rose-500/10"
@@ -6750,17 +6810,17 @@ export default function App() {
                       </div>
 
                       {/* Total Expenses */}
-                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5 min-w-0 overflow-hidden">
                         <div className="space-y-5">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
+                          <div className="flex items-start justify-between gap-2 min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Expenses</p>
-                              <p className="text-2xl sm:text-3xl font-bold text-white mt-1 break-all">
+                              <p className={cn(getAdaptiveFigureSize(f(stats.current.totalExpenses), 'breakdown'), "font-bold text-white mt-1 tabular-nums leading-tight break-words")}>
                                 {f(stats.current.totalExpenses)}
                               </p>
                             </div>
                             <span className={cn(
-                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
                               stats.trends.expenses <= 0
                                 ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
                                 : "text-rose-500 border-rose-500/30 bg-rose-500/10"
@@ -6824,20 +6884,21 @@ export default function App() {
 
                       {/* Net Profit (Executive / Guest Only) */}
                       {!isLimitedBreakdownView && (
-                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
+                      <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5 min-w-0 overflow-hidden">
                         <div className="space-y-5">
-                          <div className="flex items-start justify-between gap-2">
-                            <div>
+                          <div className="flex items-start justify-between gap-2 min-w-0">
+                            <div className="min-w-0 flex-1">
                               <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Net Profit</p>
                               <p className={cn(
-                                "text-2xl sm:text-3xl font-bold mt-1 break-all",
+                                getAdaptiveFigureSize(f(stats.current.netProfit), 'breakdown'),
+                                "font-bold mt-1 tabular-nums leading-tight break-words",
                                 stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
                               )}>
                                 {f(stats.current.netProfit)}
                               </p>
                             </div>
                             <span className={cn(
-                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border",
+                              "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
                               stats.trends.netProfit >= 0
                                 ? "text-emerald-500 border-emerald-500/30 bg-emerald-500/10"
                                 : "text-rose-500 border-rose-500/30 bg-rose-500/10"
@@ -6933,7 +6994,7 @@ export default function App() {
                     {canManageBusinessLogo && (
                       <button
                         type="button"
-                        onClick={() => logoFileInputRef.current?.click()}
+                        onClick={() => requireAuth(() => logoFileInputRef.current?.click())}
                         className="text-[10px] rowina-mono text-zinc-300 border border-zinc-700 px-3 sm:px-4 py-2 rounded-full hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center gap-2 cursor-pointer"
                         title="Upload or change business logo"
                       >
@@ -7063,7 +7124,7 @@ export default function App() {
                     <ArrowLeft size={16} /> BACK TO STORE
                   </button>
                   <button 
-                    onClick={() => {
+                    onClick={() => requireAuth(() => {
                       const product = products.find(p => p.id === selectedProductId);
                       if (product) {
                         setRestockForm({
@@ -7075,7 +7136,7 @@ export default function App() {
                         setModalSearch('');
                         setIsRestockModalOpen(true);
                       }
-                    }}
+                    })}
                     className="flex items-center gap-2 text-emerald-500 hover:text-emerald-400 transition-colors rowina-mono text-[10px] font-bold border border-emerald-500/30 px-4 py-2 rounded-full"
                   >
                     <Package size={14} /> RESTOCK UNIT
@@ -7133,9 +7194,9 @@ export default function App() {
                         <div className="flex items-center gap-4 text-left sm:text-right self-stretch sm:self-auto justify-between sm:justify-end flex-wrap">
                           {userRole === 'executive' && (
                             <div className="flex items-center gap-3 bg-rowina-gray/60 p-2.5 sm:px-4 sm:py-3 rounded-2xl border border-zinc-800/80">
-                              <div>
+                              <div className="min-w-0">
                                 <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Total Profit</p>
-                                <p className="text-xl sm:text-2xl font-bold text-emerald-500 break-all leading-tight">{f(totalProfit)}</p>
+                                <p className={cn(getAdaptiveFigureSize(f(totalProfit), 'breakdown'), "font-bold text-emerald-500 tabular-nums leading-tight break-words")}>{f(totalProfit)}</p>
                               </div>
 
                               {/* Profit Margin Sparkline */}
@@ -8250,53 +8311,158 @@ export default function App() {
                 );
               }
 
+              const DOCUMENTS_PER_DAY_LIMIT = 7;
+              const todayStr = format(new Date(), 'yyyy-MM-dd');
+              const activeDocDateFilter = normalizeDateKey(documentsDateFilter) || todayStr;
+
+              function groupByDay<T extends { date?: string }>(items: T[]): Array<{ dateKey: string; items: T[] }> {
+                const sorted = [...items].sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''));
+                const groups: Array<{ dateKey: string; items: T[] }> = [];
+                const groupMap = new Map<string, T[]>();
+                sorted.forEach(item => {
+                  const key = normalizeDateKey(item.date) || 'Undated';
+                  const existing = groupMap.get(key);
+                  if (existing) {
+                    existing.push(item);
+                  } else {
+                    const arr = [item];
+                    groupMap.set(key, arr);
+                    groups.push({ dateKey: key, items: arr });
+                  }
+                });
+                return groups;
+              }
+
+              const toggleDayExpansion = (subTab: string, dateKey: string) => {
+                const expandKey = `${subTab}:${dateKey}`;
+                setExpandedDocDays(prev => ({ ...prev, [expandKey]: !prev[expandKey] }));
+              };
+
+              const receiptsSearchQuery = receiptsSearch.trim().toLowerCase();
+              const filteredReceipts = sales.filter(sale => {
+                const saleDateKey = normalizeDateKey(sale.date) || '';
+                if (activeDocDateFilter && saleDateKey !== activeDocDateFilter) return false;
+                if (!receiptsSearchQuery) return true;
+                const product = products.find(p => p.id === sale.productId);
+                const customerId = getReceiptCustomerId(sale).toLowerCase();
+                const customerName = (sale.customerName || '').toLowerCase();
+                const receiptNo = getReceiptNumber(sale).toLowerCase();
+                return (
+                  Boolean(product?.name.toLowerCase().includes(receiptsSearchQuery)) ||
+                  sale.paymentMethod.toLowerCase().includes(receiptsSearchQuery) ||
+                  customerId.includes(receiptsSearchQuery) ||
+                  customerName.includes(receiptsSearchQuery) ||
+                  receiptNo.includes(receiptsSearchQuery)
+                );
+              });
+              const filteredInvoices = invoices.filter(inv => {
+                if (!activeDocDateFilter) return true;
+                return (normalizeDateKey(inv.date) || '') === activeDocDateFilter;
+              });
+              const filteredQuotations = quotations.filter(q => {
+                if (!activeDocDateFilter) return true;
+                return (normalizeDateKey(q.date) || '') === activeDocDateFilter;
+              });
+
+              const receiptGroups = groupByDay<Sale>(filteredReceipts);
+              const invoiceGroups = groupByDay<Invoice>(filteredInvoices);
+              const quotationGroups = groupByDay<Quotation>(filteredQuotations);
+
+              const latestActiveDocDate = (
+                documentSubTab === 'RECEIPTS'
+                  ? sales
+                  : documentSubTab === 'INVOICES'
+                    ? invoices
+                    : quotations
+              ).reduce<string>((latest, docItem) => {
+                const key = normalizeDateKey(docItem.date);
+                return key && key > latest ? key : latest;
+              }, '');
+
               return (
                 <>
-                  <div className="flex justify-between items-center">
-                    <h2 className="text-2xl font-bold rowina-title">Business Documents</h2>
-                    <div className="flex gap-2">
+                  <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
+                    <div>
+                      <h2 className="text-2xl font-bold rowina-title">Business Documents</h2>
+                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">
+                        {safeFormatDate(activeDocDateFilter, 'MMMM dd, yyyy', activeDocDateFilter)} • Max {DOCUMENTS_PER_DAY_LIMIT} cards/day
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 w-full md:w-auto">
+                      <input
+                        type="date"
+                        value={activeDocDateFilter}
+                        onChange={(e) => setDocumentsDateFilter(e.target.value || todayStr)}
+                        aria-label="Filter documents by date"
+                        className="bg-rowina-gray border border-zinc-800 rounded-2xl px-4 py-2 text-[10px] rowina-mono font-bold text-white focus:border-rowina-blue outline-none cursor-pointer"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setDocumentsDateFilter(todayStr)}
+                        className={cn(
+                          "px-3.5 py-2 rounded-2xl text-[9px] rowina-mono font-bold uppercase tracking-widest border transition-all cursor-pointer",
+                          activeDocDateFilter === todayStr
+                            ? "bg-rowina-blue/15 border-rowina-blue text-rowina-blue"
+                            : "bg-rowina-gray border-zinc-800 text-zinc-400 hover:text-white"
+                        )}
+                      >
+                        TODAY
+                      </button>
                       <button 
                         onClick={() => requireAuth(() => {
-                          const todayStr = format(new Date(), 'yyyy-MM-dd');
                           setQuotationForm(prev => {
                             const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
                             return { ...getDefaultQuotationForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
                           });
                           setIsQuotationModalOpen(true);
                         })}
-                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-rowina-blue hover:text-black transition-all"
+                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-rowina-blue hover:text-black transition-all cursor-pointer"
                       >
                         NEW QUOTE
                       </button>
                       <button 
                         onClick={() => requireAuth(() => {
-                          const todayStr = format(new Date(), 'yyyy-MM-dd');
                           setInvoiceForm(prev => {
                             const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
                             return { ...getDefaultInvoiceForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
                           });
                           setIsInvoiceModalOpen(true);
                         })}
-                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-emerald-500 hover:text-black transition-all"
+                        className="bg-zinc-800 text-white px-4 py-2 rounded-full font-bold rowina-mono text-[9px] tracking-widest hover:bg-emerald-500 hover:text-black transition-all cursor-pointer"
                       >
                         NEW INVOICE
                       </button>
                     </div>
                   </div>
 
-                  <div className="flex gap-4 border-b border-zinc-800 pb-2">
-                     {['RECEIPTS', 'INVOICES', 'QUOTATIONS'].map(sub => (
-                       <button
-                         key={sub}
-                         onClick={() => setDocumentSubTab(sub as any)}
-                         className={cn(
-                           "pb-2 rowina-mono text-[10px] font-bold tracking-widest transition-all px-2",
-                           documentSubTab === sub ? "text-rowina-blue border-b-2 border-rowina-blue" : "text-zinc-500 hover:text-zinc-300"
-                         )}
-                       >
-                         {sub}
-                       </button>
-                     ))}
+                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-800 pb-2">
+                    <div className="flex gap-4">
+                      {([
+                        { id: 'RECEIPTS', count: filteredReceipts.length },
+                        { id: 'INVOICES', count: filteredInvoices.length },
+                        { id: 'QUOTATIONS', count: filteredQuotations.length }
+                      ] as const).map(sub => (
+                        <button
+                          key={sub.id}
+                          onClick={() => setDocumentSubTab(sub.id)}
+                          className={cn(
+                            "pb-2 rowina-mono text-[10px] font-bold tracking-widest transition-all px-2 cursor-pointer",
+                            documentSubTab === sub.id ? "text-rowina-blue border-b-2 border-rowina-blue" : "text-zinc-500 hover:text-zinc-300"
+                          )}
+                        >
+                          {sub.id} ({sub.count})
+                        </button>
+                      ))}
+                    </div>
+                    {activeDocDateFilter && latestActiveDocDate && latestActiveDocDate !== activeDocDateFilter && (
+                      <button
+                        type="button"
+                        onClick={() => setDocumentsDateFilter(latestActiveDocDate)}
+                        className="px-3 py-1 rounded-full text-[9px] rowina-mono font-bold uppercase tracking-widest border border-emerald-500/30 text-emerald-500 hover:bg-emerald-500/10 transition-all cursor-pointer"
+                      >
+                        LATEST ({safeFormatDate(latestActiveDocDate, 'MMM dd')})
+                      </button>
+                    )}
                   </div>
 
                   {documentSubTab === 'RECEIPTS' && (
@@ -8311,261 +8477,364 @@ export default function App() {
                           className="w-full bg-rowina-gray border border-zinc-800 rounded-2xl pl-12 pr-6 py-3 text-xs rowina-mono outline-none"
                         />
                       </div>
-                      <div className="grid gap-4">
-                        {sales
-                          .filter(sale => {
-                            const q = receiptsSearch.trim().toLowerCase();
-                            if (!q) return true;
-                            const product = products.find(p => p.id === sale.productId);
-                            const customerId = getReceiptCustomerId(sale).toLowerCase();
-                            const customerName = (sale.customerName || '').toLowerCase();
-                            const receiptNo = getReceiptNumber(sale).toLowerCase();
-                            return (
-                              Boolean(product?.name.toLowerCase().includes(q)) ||
-                              sale.paymentMethod.toLowerCase().includes(q) ||
-                              customerId.includes(q) ||
-                              customerName.includes(q) ||
-                              receiptNo.includes(q)
-                            );
-                          })
-                          .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
-                          .map(sale => {
-                            const product = products.find(p => p.id === sale.productId);
-                            const customerId = getReceiptCustomerId(sale);
-                            const customerLabel = getReceiptCustomerLabel(sale);
-                            const receiptNo = getReceiptNumber(sale);
-                            return (
-                              <div
-                                key={sale.id}
-                                onClick={() => setSelectedReceiptId(sale.id)}
-                                className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center group cursor-pointer hover:border-rowina-blue/50 transition-all"
-                              >
-                                <div className="min-w-0 pr-4">
-                                  <div className="flex flex-wrap items-center gap-2 mb-1">
-                                    <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
-                                      {receiptNo}
-                                    </span>
-                                    <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(sale.date, 'MMMM dd, yyyy')}</p>
-                                  </div>
-                                  <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
-                                  <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
-                                    {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
-                                  </p>
-                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">METHOD: {sale.paymentMethod} • QTY: {sale.quantity}</p>
-                                </div>
-                                <div className="text-right shrink-0">
-                                  <p className="text-xl font-bold text-rowina-blue">{f(sale.quantity * sale.sellingPrice - sale.discount)}</p>
-                                  <div className="flex items-center justify-end gap-3 mt-2">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const st = stores.find(s => s.id === sale.storeId);
-                                        const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
-                                        const matchedPhone =
-                                          (sale.customerPhone || '').trim() ||
-                                          (sale.customerName
-                                            ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
-                                            : '');
-                                        setSendMessagePayload({
-                                          mode: 'receipt',
-                                          title: `Send Receipt ${receiptNo}`,
-                                          subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
-                                          recipientName: customerLabel,
-                                          initialPhone: matchedPhone,
-                                          message: buildReceiptMessage({
-                                            sale,
-                                            product,
-                                            store: st,
-                                            issuedBy: userProfile?.displayName || userProfile?.email || undefined,
-                                            formattedDate,
-                                            f
-                                          })
-                                        });
-                                      }}
-                                      className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <MessageCircle size={10} /> SEND
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSelectedReceiptId(sale.id);
-                                        setTimeout(() => window.print(), 120);
-                                      }}
-                                      className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Printer size={10} /> PRINT RECEIPT
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-                        {sales
-                          .filter(sale => {
-                            const q = receiptsSearch.trim().toLowerCase();
-                            if (!q) return true;
-                            const product = products.find(p => p.id === sale.productId);
-                            const customerId = getReceiptCustomerId(sale).toLowerCase();
-                            const customerName = (sale.customerName || '').toLowerCase();
-                            const receiptNo = getReceiptNumber(sale).toLowerCase();
-                            return (
-                              Boolean(product?.name.toLowerCase().includes(q)) ||
-                              sale.paymentMethod.toLowerCase().includes(q) ||
-                              customerId.includes(q) ||
-                              customerName.includes(q) ||
-                              receiptNo.includes(q)
-                            );
-                          }).length === 0 && (
-                      <EmptyState
-                        icon={Printer}
-                        title="No Receipts Found"
-                        description={receiptsSearch ? "No receipts match your search filter." : "Complete transactions to generate automated printable business receipts."}
-                      />
-                  )}
-                </div>
-              </div>
-            )}
+                      <div className="space-y-6">
+                        {receiptGroups.map(({ dateKey, items: dayReceipts }) => {
+                          const expandKey = `RECEIPTS:${dateKey}`;
+                          const isExpanded = Boolean(expandedDocDays[expandKey]);
+                          const visibleReceipts = isExpanded ? dayReceipts : dayReceipts.slice(0, DOCUMENTS_PER_DAY_LIMIT);
+                          const hiddenCount = dayReceipts.length - visibleReceipts.length;
+                          const dateLabel =
+                            dateKey === 'Undated'
+                              ? 'UNDATED RECEIPTS'
+                              : dateKey === todayStr
+                                ? `TODAY • ${safeFormatDate(dateKey, 'MMM dd, yyyy')}`
+                                : safeFormatDate(dateKey, 'MMMM dd, yyyy');
 
-            {documentSubTab === 'INVOICES' && (
-              <div className="space-y-4">
-                <div className="grid gap-4">
-                  {invoices
-                    .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
-                    .map(inv => (
-                      <div key={inv.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                        <div>
-                          <div className="flex items-center gap-2 mb-1">
-                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(inv.date, 'MMM dd, yyyy')}</p>
-                             <span className={cn(
-                               "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
-                               inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" : 
-                               inv.status === 'Overdue' ? "bg-rose-500/20 text-rose-500" : "bg-rowina-blue/20 text-rowina-blue"
-                             )}>
-                               {inv.status}
-                             </span>
-                          </div>
-                          <h4 className="font-bold text-white text-lg">{inv.clientName}</h4>
-                          <p className="rowina-mono text-[10px] text-zinc-500 uppercase">{inv.items.length} ITEMS • BAL: {f(inv.totalAmount - inv.paidAmount)}</p>
-                        </div>
-                          <div className="text-right">
-                          <p className="text-xl font-bold text-white">{f(inv.totalAmount)}</p>
-                          <div className="flex gap-2 mt-2 justify-end">
-                            <button className="p-1 px-2 bg-zinc-800 rounded hover:bg-rowina-blue transition-all"><Printer size={12} /></button>
-                            {inv.status !== 'Paid' && (
-                              <>
+                          return (
+                            <div key={dateKey} className="space-y-3">
+                              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="rowina-mono text-[10px] font-bold text-zinc-400 uppercase tracking-widest">{dateLabel}</span>
+                                  <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 rowina-mono text-[9px] font-bold">
+                                    {visibleReceipts.length} OF {dayReceipts.length}
+                                  </span>
+                                </div>
+                                {dayReceipts.length > DOCUMENTS_PER_DAY_LIMIT && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleDayExpansion('RECEIPTS', dateKey)}
+                                    className="rowina-mono text-[9px] font-bold uppercase tracking-widest text-rowina-blue hover:underline cursor-pointer"
+                                  >
+                                    {isExpanded ? `SHOW ONLY ${DOCUMENTS_PER_DAY_LIMIT}` : `SHOW ALL ${dayReceipts.length}`}
+                                  </button>
+                                )}
+                              </div>
+                              <div className="grid gap-4">
+                                {visibleReceipts.map(sale => {
+                                  const product = products.find(p => p.id === sale.productId);
+                                  const customerId = getReceiptCustomerId(sale);
+                                  const customerLabel = getReceiptCustomerLabel(sale);
+                                  const receiptNo = getReceiptNumber(sale);
+                                  return (
+                                    <div
+                                      key={sale.id}
+                                      onClick={() => setSelectedReceiptId(sale.id)}
+                                      className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center group cursor-pointer hover:border-rowina-blue/50 transition-all"
+                                    >
+                                      <div className="min-w-0 pr-4">
+                                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                                          <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
+                                            {receiptNo}
+                                          </span>
+                                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(sale.date, 'MMMM dd, yyyy')}</p>
+                                        </div>
+                                        <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
+                                        <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
+                                          {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
+                                        </p>
+                                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">METHOD: {sale.paymentMethod} • QTY: {sale.quantity}</p>
+                                      </div>
+                                      <div className="text-right shrink-0">
+                                        <p className="text-xl font-bold text-rowina-blue">{f(sale.quantity * sale.sellingPrice - sale.discount)}</p>
+                                        <div className="flex items-center justify-end gap-3 mt-2">
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const st = stores.find(s => s.id === sale.storeId);
+                                              const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
+                                              const matchedPhone =
+                                                (sale.customerPhone || '').trim() ||
+                                                (sale.customerName
+                                                  ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
+                                                  : '');
+                                              setSendMessagePayload({
+                                                mode: 'receipt',
+                                                title: `Send Receipt ${receiptNo}`,
+                                                subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
+                                                recipientName: customerLabel,
+                                                initialPhone: matchedPhone,
+                                                message: buildReceiptMessage({
+                                                  sale,
+                                                  product,
+                                                  store: st,
+                                                  issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                                                  formattedDate,
+                                                  f
+                                                })
+                                              });
+                                            }}
+                                            className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <MessageCircle size={10} /> SEND
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setSelectedReceiptId(sale.id);
+                                              setTimeout(() => window.print(), 120);
+                                            }}
+                                            className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <Printer size={10} /> PRINT RECEIPT
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                              {hiddenCount > 0 && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    const matchedClient = clients.find(
-                                      c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
-                                    );
-                                    const st = stores.find(s => s.id === inv.storeId);
-                                    const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
-                                    setSendMessagePayload({
-                                      mode: 'invoice_reminder',
-                                      title: `Invoice Reminder • ${inv.clientName}`,
-                                      subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
-                                      recipientName: inv.clientName,
-                                      initialPhone: matchedClient?.phone || '',
-                                      message: buildInvoiceReminderMessage({
-                                        invoice: inv,
-                                        storeName: st?.name,
-                                        formattedDate,
-                                        f
-                                      })
-                                    });
-                                  }}
-                                  className="p-1 px-2 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold flex items-center gap-1 cursor-pointer"
+                                  onClick={() => toggleDayExpansion('RECEIPTS', dateKey)}
+                                  className="w-full py-3 rounded-2xl border border-dashed border-zinc-800 text-[10px] rowina-mono font-bold text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all uppercase tracking-widest cursor-pointer"
                                 >
-                                  <MessageCircle size={10} /> REMIND
+                                  +{hiddenCount} MORE RECEIPT{hiddenCount === 1 ? '' : 'S'} ON THIS DAY (CAPPED AT {DOCUMENTS_PER_DAY_LIMIT}) — SHOW ALL
                                 </button>
-                                <button 
-                                  onClick={() => handlePayInvoice(inv)}
-                                  className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
-                                >
-                                  PAY
-                                </button>
-                              </>
-                            )}
-                          </div>
-                        </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                        {filteredReceipts.length === 0 && (
+                          <EmptyState
+                            icon={Printer}
+                            title="No Receipts Found"
+                            description={
+                              receiptsSearch
+                                ? "No receipts match your search and date filter."
+                                : `No receipts recorded on ${safeFormatDate(activeDocDateFilter, 'MMM dd, yyyy', activeDocDateFilter)}.`
+                            }
+                            actionLabel={latestActiveDocDate && latestActiveDocDate !== activeDocDateFilter ? `VIEW LATEST (${safeFormatDate(latestActiveDocDate, 'MMM dd').toUpperCase()})` : undefined}
+                            onAction={latestActiveDocDate && latestActiveDocDate !== activeDocDateFilter ? () => setDocumentsDateFilter(latestActiveDocDate) : undefined}
+                          />
+                        )}
                       </div>
-                    ))}
-                  {invoices.length === 0 && (
-                    <EmptyState
-                      icon={CreditCard}
-                      title="No Invoices Found"
-                      description="Generate client invoices to demand pending payments."
-                      actionLabel="NEW INVOICE"
-                      onAction={() => requireAuth(() => {
-                        const todayStr = format(new Date(), 'yyyy-MM-dd');
-                        setInvoiceForm(prev => {
-                          const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
-                          return { ...getDefaultInvoiceForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
-                        });
-                        setIsInvoiceModalOpen(true);
-                      })}
-                    />
+                    </div>
                   )}
-                </div>
-              </div>
-            )}
 
-            {documentSubTab === 'QUOTATIONS' && (
-              <div className="space-y-4">
-                <div className="grid gap-4">
-                  {quotations
-                    .sort((a, b) => (normalizeDateKey(b.date) || '').localeCompare(normalizeDateKey(a.date) || ''))
-                    .map(q => (
-                      <div key={q.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                        <div>
-                          <div className="flex items-center gap-2 mb-1">
-                             <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(q.date, 'MMM dd, yyyy')}</p>
-                             <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
-                               {q.status}
-                             </span>
-                          </div>
-                          <h4 className="font-bold text-white text-lg">{q.clientName}</h4>
-                          <p className="rowina-mono text-[10px] text-zinc-500 uppercase">{q.items.length} ITEMS • EXPIRES: {q.expiryDate || 'N/A'}</p>
-                        </div>
-                        <div className="text-right">
-                          <p className="text-xl font-bold text-white">{f(q.totalAmount)}</p>
-                          <div className="flex gap-2 mt-2 justify-end">
-                            <button className="p-1 px-2 bg-zinc-800 rounded hover:bg-rowina-blue transition-all"><Printer size={12} /></button>
-                            {q.status !== 'Accepted' && (
-                              <button 
-                                onClick={() => handleConvertQuotationToInvoice(q)}
-                                className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
+                  {documentSubTab === 'INVOICES' && (
+                    <div className="space-y-6">
+                      {invoiceGroups.map(({ dateKey, items: dayInvoices }) => {
+                        const expandKey = `INVOICES:${dateKey}`;
+                        const isExpanded = Boolean(expandedDocDays[expandKey]);
+                        const visibleInvoices = isExpanded ? dayInvoices : dayInvoices.slice(0, DOCUMENTS_PER_DAY_LIMIT);
+                        const hiddenCount = dayInvoices.length - visibleInvoices.length;
+                        const dateLabel =
+                          dateKey === 'Undated'
+                            ? 'UNDATED INVOICES'
+                            : dateKey === todayStr
+                              ? `TODAY • ${safeFormatDate(dateKey, 'MMM dd, yyyy')}`
+                              : safeFormatDate(dateKey, 'MMMM dd, yyyy');
+
+                        return (
+                          <div key={dateKey} className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                              <div className="flex items-center gap-2">
+                                <span className="rowina-mono text-[10px] font-bold text-zinc-400 uppercase tracking-widest">{dateLabel}</span>
+                                <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 rowina-mono text-[9px] font-bold">
+                                  {visibleInvoices.length} OF {dayInvoices.length}
+                                </span>
+                              </div>
+                              {dayInvoices.length > DOCUMENTS_PER_DAY_LIMIT && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleDayExpansion('INVOICES', dateKey)}
+                                  className="rowina-mono text-[9px] font-bold uppercase tracking-widest text-rowina-blue hover:underline cursor-pointer"
+                                >
+                                  {isExpanded ? `SHOW ONLY ${DOCUMENTS_PER_DAY_LIMIT}` : `SHOW ALL ${dayInvoices.length}`}
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid gap-4">
+                              {visibleInvoices.map(inv => (
+                                <div key={inv.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
+                                  <div>
+                                    <div className="flex items-center gap-2 mb-1">
+                                      <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(inv.date, 'MMM dd, yyyy')}</p>
+                                      <span className={cn(
+                                        "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
+                                        inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" : 
+                                        inv.status === 'Overdue' ? "bg-rose-500/20 text-rose-500" : "bg-rowina-blue/20 text-rowina-blue"
+                                      )}>
+                                        {inv.status}
+                                      </span>
+                                    </div>
+                                    <h4 className="font-bold text-white text-lg">{inv.clientName}</h4>
+                                    <p className="rowina-mono text-[10px] text-zinc-500 uppercase">{inv.items.length} ITEMS • BAL: {f(inv.totalAmount - inv.paidAmount)}</p>
+                                  </div>
+                                  <div className="text-right">
+                                    <p className="text-xl font-bold text-white">{f(inv.totalAmount)}</p>
+                                    <div className="flex gap-2 mt-2 justify-end">
+                                      <button className="p-1 px-2 bg-zinc-800 rounded hover:bg-rowina-blue transition-all"><Printer size={12} /></button>
+                                      {inv.status !== 'Paid' && (
+                                        <>
+                                          <button
+                                            type="button"
+                                            onClick={() => {
+                                              const matchedClient = clients.find(
+                                                c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
+                                              );
+                                              const st = stores.find(s => s.id === inv.storeId);
+                                              const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
+                                              setSendMessagePayload({
+                                                mode: 'invoice_reminder',
+                                                title: `Invoice Reminder • ${inv.clientName}`,
+                                                subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
+                                                recipientName: inv.clientName,
+                                                initialPhone: matchedClient?.phone || '',
+                                                message: buildInvoiceReminderMessage({
+                                                  invoice: inv,
+                                                  storeName: st?.name,
+                                                  formattedDate,
+                                                  f
+                                                })
+                                              });
+                                            }}
+                                            className="p-1 px-2 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <MessageCircle size={10} /> REMIND
+                                          </button>
+                                          <button 
+                                            onClick={() => handlePayInvoice(inv)}
+                                            className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
+                                          >
+                                            PAY
+                                          </button>
+                                        </>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            {hiddenCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleDayExpansion('INVOICES', dateKey)}
+                                className="w-full py-3 rounded-2xl border border-dashed border-zinc-800 text-[10px] rowina-mono font-bold text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all uppercase tracking-widest cursor-pointer"
                               >
-                                CONVERT
+                                +{hiddenCount} MORE INVOICE{hiddenCount === 1 ? '' : 'S'} ON THIS DAY (CAPPED AT {DOCUMENTS_PER_DAY_LIMIT}) — SHOW ALL
                               </button>
                             )}
                           </div>
-                        </div>
-                      </div>
-                    ))}
-                  {quotations.length === 0 && (
-                    <EmptyState
-                      icon={FileText}
-                      title="No Quotations Found"
-                      description="Create quotations or price estimates to pitch to prospective clients."
-                      actionLabel="NEW QUOTE"
-                      onAction={() => requireAuth(() => {
-                        const todayStr = format(new Date(), 'yyyy-MM-dd');
-                        setQuotationForm(prev => {
-                          const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
-                          return { ...getDefaultQuotationForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
-                        });
-                        setIsQuotationModalOpen(true);
+                        );
                       })}
-                    />
+                      {filteredInvoices.length === 0 && (
+                        <EmptyState
+                          icon={CreditCard}
+                          title="No Invoices Found"
+                          description={`No invoices recorded on ${safeFormatDate(activeDocDateFilter, 'MMM dd, yyyy', activeDocDateFilter)}.`}
+                          actionLabel="NEW INVOICE"
+                          onAction={() => {
+                            requireAuth(() => {
+                              setInvoiceForm(prev => {
+                                const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                                return { ...getDefaultInvoiceForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                              });
+                              setIsInvoiceModalOpen(true);
+                            });
+                          }}
+                        />
+                      )}
+                    </div>
                   )}
-                </div>
-              </div>
-            )}
+
+                  {documentSubTab === 'QUOTATIONS' && (
+                    <div className="space-y-6">
+                      {quotationGroups.map(({ dateKey, items: dayQuotations }) => {
+                        const expandKey = `QUOTATIONS:${dateKey}`;
+                        const isExpanded = Boolean(expandedDocDays[expandKey]);
+                        const visibleQuotations = isExpanded ? dayQuotations : dayQuotations.slice(0, DOCUMENTS_PER_DAY_LIMIT);
+                        const hiddenCount = dayQuotations.length - visibleQuotations.length;
+                        const dateLabel =
+                          dateKey === 'Undated'
+                            ? 'UNDATED QUOTATIONS'
+                            : dateKey === todayStr
+                              ? `TODAY • ${safeFormatDate(dateKey, 'MMM dd, yyyy')}`
+                              : safeFormatDate(dateKey, 'MMMM dd, yyyy');
+
+                        return (
+                          <div key={dateKey} className="space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                              <div className="flex items-center gap-2">
+                                <span className="rowina-mono text-[10px] font-bold text-zinc-400 uppercase tracking-widest">{dateLabel}</span>
+                                <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 rowina-mono text-[9px] font-bold">
+                                  {visibleQuotations.length} OF {dayQuotations.length}
+                                </span>
+                              </div>
+                              {dayQuotations.length > DOCUMENTS_PER_DAY_LIMIT && (
+                                <button
+                                  type="button"
+                                  onClick={() => toggleDayExpansion('QUOTATIONS', dateKey)}
+                                  className="rowina-mono text-[9px] font-bold uppercase tracking-widest text-rowina-blue hover:underline cursor-pointer"
+                                >
+                                  {isExpanded ? `SHOW ONLY ${DOCUMENTS_PER_DAY_LIMIT}` : `SHOW ALL ${dayQuotations.length}`}
+                                </button>
+                              )}
+                            </div>
+                            <div className="grid gap-4">
+                              {visibleQuotations.map(q => (
+                                <div key={q.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
+                                  <div>
+                                    <div className="flex items-center gap-2 mb-1">
+                                      <p className="rowina-mono text-[8px] text-zinc-500 uppercase">{safeFormatDate(q.date, 'MMM dd, yyyy')}</p>
+                                      <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
+                                        {q.status}
+                                      </span>
+                                    </div>
+                                    <h4 className="font-bold text-white text-lg">{q.clientName}</h4>
+                                    <p className="rowina-mono text-[10px] text-zinc-500 uppercase">{q.items.length} ITEMS • EXPIRES: {q.expiryDate || 'N/A'}</p>
+                                  </div>
+                                  <div className="text-right">
+                                    <p className="text-xl font-bold text-white">{f(q.totalAmount)}</p>
+                                    <div className="flex gap-2 mt-2 justify-end">
+                                      <button className="p-1 px-2 bg-zinc-800 rounded hover:bg-rowina-blue transition-all"><Printer size={12} /></button>
+                                      {q.status !== 'Accepted' && (
+                                        <button 
+                                          onClick={() => handleConvertQuotationToInvoice(q)}
+                                          className="p-1 px-2 bg-zinc-800 rounded hover:bg-emerald-500 transition-all text-[8px] rowina-mono font-bold"
+                                        >
+                                          CONVERT
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                            {hiddenCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => toggleDayExpansion('QUOTATIONS', dateKey)}
+                                className="w-full py-3 rounded-2xl border border-dashed border-zinc-800 text-[10px] rowina-mono font-bold text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all uppercase tracking-widest cursor-pointer"
+                              >
+                                +{hiddenCount} MORE QUOTATION{hiddenCount === 1 ? '' : 'S'} ON THIS DAY (CAPPED AT {DOCUMENTS_PER_DAY_LIMIT}) — SHOW ALL
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {filteredQuotations.length === 0 && (
+                        <EmptyState
+                          icon={FileText}
+                          title="No Quotations Found"
+                          description={`No quotations recorded on ${safeFormatDate(activeDocDateFilter, 'MMM dd, yyyy', activeDocDateFilter)}.`}
+                          actionLabel="NEW QUOTE"
+                          onAction={() => {
+                            requireAuth(() => {
+                              setQuotationForm(prev => {
+                                const hasDraft = Boolean((prev.clientName || '').trim() || (prev.items && prev.items.length > 0));
+                                return { ...getDefaultQuotationForm(), ...prev, date: hasDraft ? (normalizeDateKey(prev.date) || todayStr) : todayStr };
+                              });
+                              setIsQuotationModalOpen(true);
+                            });
+                          }}
+                        />
+                      )}
+                    </div>
+                  )}
                 </>
               );
             })()}
@@ -8855,17 +9124,17 @@ export default function App() {
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-                    <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] flex flex-col justify-between">
+                    <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between">
                       <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Daily Revenue</p>
-                      <div className="mt-2">
-                        <p className="text-3xl sm:text-4xl font-bold tracking-tight text-white">{f(revenue)}</p>
+                      <div className="mt-2 min-w-0">
+                        <p className={cn(getAdaptiveFigureSize(f(revenue), 'report'), "font-bold tracking-tight tabular-nums leading-tight break-words text-white")}>{f(revenue)}</p>
                       </div>
                     </div>
                     {userRole === 'executive' && (
-                      <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] flex flex-col justify-between">
+                      <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between">
                         <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Daily Profit</p>
-                        <div className="mt-2">
-                          <p className={cn("text-3xl sm:text-4xl font-bold tracking-tight", netProfit >= 0 ? "text-emerald-500" : "text-rose-500")}>
+                        <div className="mt-2 min-w-0">
+                          <p className={cn(getAdaptiveFigureSize(f(netProfit), 'report'), "font-bold tracking-tight tabular-nums leading-tight break-words", netProfit >= 0 ? "text-emerald-500" : "text-rose-500")}>
                             {f(netProfit)}
                           </p>
                         </div>
@@ -9202,7 +9471,11 @@ export default function App() {
                         className="w-full h-full object-contain p-1.5"
                       />
                     ) : (
-                      <ImageIcon size={26} className="text-rowina-blue" />
+                      <img
+                        src="/pwa-192x192.png"
+                        alt="Default Web App Logo"
+                        className="w-full h-full object-cover"
+                      />
                     )}
                   </div>
                   <div>
@@ -9220,7 +9493,7 @@ export default function App() {
                 {canManageBusinessLogo && (
                   <button
                     type="button"
-                    onClick={() => logoFileInputRef.current?.click()}
+                    onClick={() => requireAuth(() => logoFileInputRef.current?.click())}
                     className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase rowina-pill-active flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Upload size={15} /> {businessLogo ? 'CHANGE BUSINESS LOGO' : 'UPLOAD BUSINESS LOGO'}
@@ -9229,7 +9502,7 @@ export default function App() {
                 {canManageBusinessLogo && businessLogo ? (
                   <button
                     type="button"
-                    onClick={handleRemoveBusinessLogo}
+                    onClick={() => requireAuth(handleRemoveBusinessLogo)}
                     className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase border border-rose-500/30 bg-rowina-black text-rose-500 hover:bg-rose-500/10 transition-all flex items-center justify-center gap-2 cursor-pointer"
                   >
                     <Trash2 size={15} /> REMOVE LOGO

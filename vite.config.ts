@@ -12,7 +12,8 @@ export default defineConfig(() => {
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: [
-          'favicon.svg',
+          'favicon.png',
+          'favicon.ico',
           'apple-touch-icon.png',
           'pwa-192x192.png',
           'pwa-512x512.png',
@@ -25,7 +26,7 @@ export default defineConfig(() => {
           short_name: 'Rowina',
           description: 'Financial tracking and offline POS management for Rowina businesses.',
           theme_color: '#0A84FF',
-          background_color: '#050505',
+          background_color: '#13213e',
           display: 'standalone',
           start_url: '/',
           scope: '/',
