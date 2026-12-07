@@ -208,13 +208,15 @@ service cloud.firestore {
     }
 
     function isValidUser(data) {
-      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'lowStockSoundEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed', 'tutorialCompleted']) &&
+      return hasOnlyAllowedFields(['email', 'role', 'displayName', 'assignedStoreIds', 'id', 'ownerId', 'canViewFinancialBreakdown', 'canUploadLogo', 'phone', 'tempPassword', 'notificationsEnabled', 'externalNotificationsEnabled', 'lowStockSoundEnabled', 'otpSecret', 'otpEnabled', 'plan', 'hasSubscribed', 'tutorialCompleted']) &&
         hasRequiredFields(['email', 'role']) &&
         data.email is string && isValidEmail(data.email) && data.email.size() <= 100 &&
         data.role in ['executive', 'employee'] &&
         (!('displayName' in data) || (data.displayName is string && data.displayName.size() <= 100)) &&
         (!('assignedStoreIds' in data) || (data.assignedStoreIds is list && data.assignedStoreIds.size() <= 100)) &&
         (!('ownerId' in data) || (data.ownerId is string)) &&
+        (!('canViewFinancialBreakdown' in data) || (data.canViewFinancialBreakdown is bool)) &&
+        (!('canUploadLogo' in data) || (data.canUploadLogo is bool)) &&
         (!('phone' in data) || (data.phone is string && data.phone.size() <= 20)) &&
         (!('tempPassword' in data) || data.tempPassword == null || (resource != null && 'tempPassword' in resource.data && data.tempPassword == resource.data.tempPassword)) &&
         (!('notificationsEnabled' in data) || (data.notificationsEnabled is bool)) &&
@@ -397,7 +399,7 @@ service cloud.firestore {
         request.auth.uid == userId ||
         (request.auth.token.email != null && (userId == request.auth.token.email || userId == request.auth.token.email.lower())) ||
         resource.data.get('ownerId', '') == request.auth.uid ||
-        (isAdmin() && resource.data.get('ownerId', '') == getAccountOwnerId())
+        (isAdmin() && (resource.data.get('ownerId', '') == getAccountOwnerId() || (userId.matches('.*@.*') && resource.data.get('ownerId', '') == '')))
       );
       allow list: if isAuthenticated() && (
         resource.data.ownerId == request.auth.uid ||
@@ -412,7 +414,9 @@ service cloud.firestore {
                 request.auth.token.email != null &&
                 exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower())) &&
                 request.resource.data.role == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.role &&
-                request.resource.data.get('ownerId', '') == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('ownerId', '')
+                request.resource.data.get('ownerId', '') == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('ownerId', '') &&
+                request.resource.data.get('canViewFinancialBreakdown', true) == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('canViewFinancialBreakdown', true) &&
+                request.resource.data.get('canUploadLogo', true) == get(/databases/$(database)/documents/users/$(request.auth.token.email.lower())).data.get('canUploadLogo', true)
               ) ||
               (
                 (request.auth.token.email == null || !exists(/databases/$(database)/documents/users/$(request.auth.token.email.lower()))) &&
@@ -434,14 +438,23 @@ service cloud.firestore {
               (
                 request.resource.data.role == resource.data.role &&
                 request.resource.data.get('ownerId', '') == resource.data.get('ownerId', '') &&
-                request.resource.data.get('assignedStoreIds', []) == resource.data.get('assignedStoreIds', [])
+                request.resource.data.get('assignedStoreIds', []) == resource.data.get('assignedStoreIds', []) &&
+                request.resource.data.get('canViewFinancialBreakdown', true) == resource.data.get('canViewFinancialBreakdown', true) &&
+                request.resource.data.get('canUploadLogo', true) == resource.data.get('canUploadLogo', true)
               )
             )
           ) ||
           (
             isAdmin() &&
-            (userId == request.auth.uid || resource.data.get('ownerId', '') == getAccountOwnerId()) &&
-            request.resource.data.get('ownerId', '') == resource.data.get('ownerId', '')
+            (
+              userId == request.auth.uid ||
+              resource.data.get('ownerId', '') == getAccountOwnerId() ||
+              (userId.matches('.*@.*') && resource.data.get('ownerId', '') == '')
+            ) &&
+            (
+              request.resource.data.get('ownerId', '') == resource.data.get('ownerId', '') ||
+              (userId.matches('.*@.*') && resource.data.get('ownerId', '') == '' && request.resource.data.get('ownerId', '') == getAccountOwnerId())
+            )
           )
         );
       allow delete: if isAuthenticated() && (

@@ -20,6 +20,7 @@ interface ReceiptDetailViewProps {
   sale: Sale;
   product?: Product;
   store?: Store;
+  businessLogo?: string;
   issuedBy?: string;
   customerPhone?: string;
   backLabel: string;
@@ -55,6 +56,7 @@ const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
   sale,
   product,
   store,
+  businessLogo,
   issuedBy,
   customerPhone,
   backLabel,
@@ -85,7 +87,17 @@ const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
     });
 
     const pageWidth = doc.internal.pageSize.getWidth();
-    let y = 16;
+    let y = 14;
+
+    if (businessLogo && /^data:image\/(png|jpeg|jpg);base64,/i.test(businessLogo)) {
+      try {
+        const formatType = businessLogo.startsWith('data:image/jpeg') || businessLogo.startsWith('data:image/jpg') ? 'JPEG' : 'PNG';
+        doc.addImage(businessLogo, formatType, pageWidth / 2 - 9, y, 18, 18);
+        y += 22;
+      } catch {
+        // Skip logo in PDF if image format is unsupported
+      }
+    }
 
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(16);
@@ -298,18 +310,28 @@ const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
       >
         {/* Receipt Brand & Store Header */}
         <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4 border-b border-zinc-800 pb-6">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Receipt size={18} className="text-rowina-blue" />
-              <h3 className="text-lg font-bold tracking-tight text-white">Rowina Sales Tracker</h3>
-            </div>
-            {store && (
-              <p className="rowina-mono text-[10px] text-zinc-400 flex items-center gap-1.5">
-                <Building2 size={11} />
-                {store.name}
-                {store.location ? ` • ${store.location}` : ''}
-              </p>
+          <div className="flex items-center gap-3.5">
+            {businessLogo && (
+              <img
+                src={businessLogo}
+                alt="Business Logo"
+                referrerPolicy="no-referrer"
+                className="w-12 h-12 rounded-xl object-contain bg-white/5 border border-zinc-700/60 p-1 shrink-0"
+              />
             )}
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Receipt size={18} className="text-rowina-blue" />
+                <h3 className="text-lg font-bold tracking-tight text-white">Rowina Sales Tracker</h3>
+              </div>
+              {store && (
+                <p className="rowina-mono text-[10px] text-zinc-400 flex items-center gap-1.5">
+                  <Building2 size={11} />
+                  {store.name}
+                  {store.location ? ` • ${store.location}` : ''}
+                </p>
+              )}
+            </div>
           </div>
           <div className="sm:text-right">
             <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Receipt Number</p>

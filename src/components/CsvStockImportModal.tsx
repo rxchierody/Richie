@@ -9,7 +9,8 @@ import {
   CheckCircle2,
   ClipboardPaste,
   RefreshCw,
-  ArrowRight
+  ArrowRight,
+  Sparkles
 } from 'lucide-react';
 import { Product, Store, UserRole } from '../types';
 import { cn } from '../lib/utils';
@@ -20,6 +21,7 @@ import {
   buildSampleStockCsv,
   CsvColumnMapping,
   CsvDuplicateMode,
+  CsvSortMode,
   CsvPreviewRow
 } from '../lib/csvStockImport';
 
@@ -74,6 +76,8 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
     lowStockThreshold: null
   });
   const [duplicateMode, setDuplicateMode] = useState<CsvDuplicateMode>('restock');
+  const [smartAutoArrange, setSmartAutoArrange] = useState<boolean>(true);
+  const [sortMode, setSortMode] = useState<CsvSortMode>('category_name');
   const [defaultMarkupPercent, setDefaultMarkupPercent] = useState<string>('0');
   const [localError, setLocalError] = useState<string | null>(null);
 
@@ -95,7 +99,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
 
   useEffect(() => {
     if (parsedCsv && parsedCsv.headers.length > 0) {
-      setMapping(autoDetectColumnMapping(parsedCsv.headers));
+      setMapping(autoDetectColumnMapping(parsedCsv.headers, parsedCsv.rows));
     }
   }, [parsedCsv]);
 
@@ -109,9 +113,11 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
       targetStoreId,
       duplicateMode,
       defaultMarkupPercent: Number.isFinite(markupNum) ? markupNum : 0,
-      hasHeader: parsedCsv.hasHeader
+      hasHeader: parsedCsv.hasHeader,
+      smartAutoArrange,
+      sortMode
     });
-  }, [parsedCsv, mapping, products, targetStoreId, duplicateMode, defaultMarkupPercent]);
+  }, [parsedCsv, mapping, products, targetStoreId, duplicateMode, defaultMarkupPercent, smartAutoArrange, sortMode]);
 
   const summary = useMemo(() => {
     let createCount = 0;
@@ -119,14 +125,17 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
     let skipCount = 0;
     let invalidCount = 0;
     let totalBuyingValue = 0;
+    let autoOrganizedCount = 0;
 
     for (const row of previewRows) {
       if (row.action === 'create') {
         createCount++;
         totalBuyingValue += row.quantity * row.buyingPrice;
+        if (row.unitSeparated || row.autoArranged) autoOrganizedCount++;
       } else if (row.action === 'restock') {
         restockCount++;
         totalBuyingValue += row.quantity * row.buyingPrice;
+        if (row.unitSeparated || row.autoArranged) autoOrganizedCount++;
       } else if (row.action === 'skip') {
         skipCount++;
       } else {
@@ -140,7 +149,8 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
       skipCount,
       invalidCount,
       actionableCount: createCount + restockCount,
-      totalBuyingValue
+      totalBuyingValue,
+      autoOrganizedCount
     };
   }, [previewRows]);
 
@@ -206,7 +216,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
       setLocalError('Please select or create a target store before importing.');
       return;
     }
-    if (mapping.name === null || mapping.quantity === null || mapping.buyingPrice === null) {
+    if (!smartAutoArrange && (mapping.name === null || mapping.quantity === null || mapping.buyingPrice === null)) {
       setLocalError('Please map Stock Name, Quantity, and Buying Price columns.');
       return;
     }
@@ -386,7 +396,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                         Drop your CSV file here or click to browse
                       </p>
                       <p className="rowina-mono text-[10px] text-zinc-500">
-                        SUPPORTS NAME, QUANTITY, BUYING PRICE (+ OPTIONAL SELLING PRICE, CATEGORY, UNIT)
+                        AUTO-DETECTS COLUMNS, SEPARATES UNITS &amp; ITEMS, AND ARRANGES DISORGANIZED CSVs
                       </p>
                     </>
                   )}
@@ -417,7 +427,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                     setRawText(e.target.value);
                   }}
                   placeholder={
-                    'Name,Quantity,Buying Price,Selling Price\nWireless Mouse,25,8.50,15.00\nUSB-C Cable,60,2.20,5.00'
+                    'Paste clean or disorganized stock rows (units/columns auto-separated & arranged):\nSugar (kgs), 25 kgs, 120, 150\n25 pcs Wireless Mouse | 8.50 | 15.00 | Electronics'
                   }
                   className="w-full bg-rowina-black border border-zinc-800 rounded-2xl p-4 text-xs rowina-mono text-white focus:border-rowina-blue outline-none"
                 />
@@ -430,17 +440,28 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                 <div className="bg-rowina-black/70 border border-zinc-800 rounded-3xl p-5 space-y-4">
                   <div className="flex flex-wrap justify-between items-center gap-3">
                     <h4 className="rowina-mono text-[11px] font-bold text-white uppercase tracking-widest">
-                      Column Mapping
+                      Column Mapping &amp; Auto-Arrange
                     </h4>
-                    <label className="flex items-center gap-2 text-[10px] rowina-mono text-zinc-400 cursor-pointer select-none">
-                      <input
-                        type="checkbox"
-                        checked={parsedCsv.hasHeader}
-                        onChange={(e) => setHasHeaderOverride(e.target.checked)}
-                        className="accent-rowina-blue rounded"
-                      />
-                      FIRST ROW IS HEADER
-                    </label>
+                    <div className="flex flex-wrap items-center gap-4">
+                      <label className="flex items-center gap-2 text-[10px] rowina-mono text-rowina-blue cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={smartAutoArrange}
+                          onChange={(e) => setSmartAutoArrange(e.target.checked)}
+                          className="accent-rowina-blue rounded"
+                        />
+                        AUTO-SEPARATE UNITS &amp; FIX ROWS
+                      </label>
+                      <label className="flex items-center gap-2 text-[10px] rowina-mono text-zinc-400 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={parsedCsv.hasHeader}
+                          onChange={(e) => setHasHeaderOverride(e.target.checked)}
+                          className="accent-rowina-blue rounded"
+                        />
+                        FIRST ROW IS HEADER
+                      </label>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
@@ -543,7 +564,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                         onChange={(e) => updateMapping('unit', e.target.value)}
                         className="w-full bg-rowina-gray border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white focus:border-rowina-blue outline-none"
                       >
-                        <option value="">Default (pcs)</option>
+                        <option value="">{smartAutoArrange ? 'Auto-Extract / pcs' : 'Default (pcs)'}</option>
                         {parsedCsv.headers.map((h, i) => (
                           <option key={i} value={i}>
                             {h}
@@ -553,8 +574,8 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                     </div>
                   </div>
 
-                  {/* Duplicate Strategy & Default Markup */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-3 border-t border-zinc-800/80">
+                  {/* Duplicate Strategy, Sort Arrangement & Default Markup */}
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-zinc-800/80">
                     <div className="space-y-1.5">
                       <label className="text-[9px] rowina-mono text-zinc-400 uppercase">
                         Existing Item Behavior
@@ -564,32 +585,47 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                           type="button"
                           onClick={() => setDuplicateMode('restock')}
                           className={cn(
-                            'px-3 py-2 rounded-xl text-[10px] rowina-mono border transition-all text-center',
+                            'px-2.5 py-2 rounded-xl text-[10px] rowina-mono border transition-all text-center',
                             duplicateMode === 'restock'
                               ? 'bg-emerald-500/15 border-emerald-500/50 text-emerald-400 font-bold'
                               : 'bg-rowina-gray border-zinc-800 text-zinc-400 hover:text-white'
                           )}
                         >
-                          RESTOCK &amp; UPDATE
+                          RESTOCK
                         </button>
                         <button
                           type="button"
                           onClick={() => setDuplicateMode('skip')}
                           className={cn(
-                            'px-3 py-2 rounded-xl text-[10px] rowina-mono border transition-all text-center',
+                            'px-2.5 py-2 rounded-xl text-[10px] rowina-mono border transition-all text-center',
                             duplicateMode === 'skip'
                               ? 'bg-amber-500/15 border-amber-500/50 text-amber-400 font-bold'
                               : 'bg-rowina-gray border-zinc-800 text-zinc-400 hover:text-white'
                           )}
                         >
-                          SKIP DUPLICATES
+                          SKIP DUPS
                         </button>
                       </div>
                     </div>
 
                     <div className="space-y-1.5">
                       <label className="text-[9px] rowina-mono text-zinc-400 uppercase">
-                        Default Markup % (If No Selling Price)
+                        Arrange Rows By
+                      </label>
+                      <select
+                        value={sortMode}
+                        onChange={(e) => setSortMode(e.target.value as CsvSortMode)}
+                        className="w-full bg-rowina-gray border border-zinc-800 rounded-xl px-3 py-2 text-xs text-white focus:border-rowina-blue outline-none"
+                      >
+                        <option value="category_name">Category &amp; Item Name</option>
+                        <option value="name_asc">Item Name (A–Z)</option>
+                        <option value="original">Original Row Order</option>
+                      </select>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <label className="text-[9px] rowina-mono text-zinc-400 uppercase">
+                        Default Markup % (Auto Price)
                       </label>
                       <div className="flex items-center gap-2">
                         <input
@@ -636,15 +672,23 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
 
                 {/* Preview Table */}
                 <div className="bg-rowina-black/70 border border-zinc-800 rounded-3xl overflow-hidden">
-                  <div className="px-4 py-3 border-b border-zinc-800 flex justify-between items-center">
+                  <div className="px-4 py-3 border-b border-zinc-800 flex flex-wrap justify-between items-center gap-2">
                     <span className="rowina-mono text-[10px] text-zinc-400 uppercase tracking-widest">
                       Import Preview ({previewRows.length} rows)
                     </span>
-                    {summary.invalidCount > 0 && (
-                      <span className="rowina-mono text-[9px] text-rose-400">
-                        INVALID ROWS WILL BE EXCLUDED
-                      </span>
-                    )}
+                    <div className="flex items-center gap-3">
+                      {summary.autoOrganizedCount > 0 && (
+                        <span className="inline-flex items-center gap-1 rowina-mono text-[9px] text-rowina-blue">
+                          <Sparkles size={11} />
+                          {summary.autoOrganizedCount} AUTO-SEPARATED / ARRANGED
+                        </span>
+                      )}
+                      {summary.invalidCount > 0 && (
+                        <span className="rowina-mono text-[9px] text-rose-400">
+                          INVALID ROWS WILL BE EXCLUDED
+                        </span>
+                      )}
+                    </div>
                   </div>
                   <div className="max-h-60 overflow-y-auto custom-scrollbar">
                     <table className="w-full text-left border-collapse">
@@ -653,6 +697,7 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                           <th className="py-2.5 px-3">Row</th>
                           <th className="py-2.5 px-3">Status</th>
                           <th className="py-2.5 px-3">Item Name</th>
+                          <th className="py-2.5 px-3">Unit</th>
                           <th className="py-2.5 px-3 text-right">Qty</th>
                           <th className="py-2.5 px-3 text-right">Buying</th>
                           <th className="py-2.5 px-3 text-right">Selling</th>
@@ -704,9 +749,17 @@ const CsvStockImportModal: React.FC<CsvStockImportModalProps> = ({
                                 <p className="rowina-mono text-[9px] text-rose-400">{row.error}</p>
                               ) : (
                                 <p className="rowina-mono text-[9px] text-zinc-500">
-                                  {row.category} • {row.unit}
+                                  {row.category}
+                                  {(row.unitSeparated || row.autoArranged) && (
+                                    <span className="text-rowina-blue ml-1.5">• AUTO</span>
+                                  )}
                                 </p>
                               )}
+                            </td>
+                            <td className="py-2.5 px-3">
+                              <span className="inline-flex items-center px-2 py-0.5 rounded bg-zinc-800/80 text-zinc-200 rowina-mono text-[10px]">
+                                {row.unit}
+                              </span>
                             </td>
                             <td className="py-2.5 px-3 text-right rowina-mono text-white">
                               {row.matchedProduct && row.action === 'restock' ? (

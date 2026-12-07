@@ -123,6 +123,10 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
 
   const handleConfirmSend = async (channel: SendChannel) => {
     if (!normalized.isValid || sendingChannel) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setSendError('You are offline. Reconnect to the internet to confirm WhatsApp or SMS messages.');
+      return;
+    }
     setSendingChannel(channel);
     setSendError(null);
     try {

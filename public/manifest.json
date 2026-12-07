@@ -1,21 +1,31 @@
 {
-  "name": "Rowina Business Command",
+  "id": "/",
+  "name": "Rowina finance",
   "short_name": "Rowina",
-  "description": "Advanced business management and intelligence platform.",
+  "description": "Financial tracking and offline POS management for Rowina businesses.",
   "start_url": "/",
+  "scope": "/",
   "display": "standalone",
-  "background_color": "#000000",
-  "theme_color": "#000000",
+  "background_color": "#050505",
+  "theme_color": "#0A84FF",
   "icons": [
     {
-      "src": "https://picsum.photos/seed/rowina/192/192",
+      "src": "/pwa-192x192.png",
       "sizes": "192x192",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
     },
     {
-      "src": "https://picsum.photos/seed/rowina/512/512",
+      "src": "/pwa-512x512.png",
       "sizes": "512x512",
-      "type": "image/png"
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/pwa-maskable-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

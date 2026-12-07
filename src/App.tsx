@@ -54,7 +54,10 @@ import {
   Moon,
   Target,
   History,
-  Save
+  Save,
+  Wifi,
+  WifiOff,
+  Image as ImageIcon
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -323,6 +326,82 @@ const withTimeout = <T,>(promise: Promise<T>, ms = 8000, errorMsg = "Operation t
     promise,
     new Promise<never>((_, reject) => setTimeout(() => reject(new Error(errorMsg)), ms))
   ]);
+};
+
+type OfflineWriteOp =
+  | { op: 'set'; collection: string; id: string; data: Record<string, any> }
+  | { op: 'update'; collection: string; id: string; data: Record<string, any> }
+  | { op: 'delete'; collection: string; id: string };
+
+interface OfflineSyncItem {
+  id: string;
+  label: string;
+  createdAt: string;
+  ops: OfflineWriteOp[];
+}
+
+const isFatalFirestoreError = (err: unknown): boolean => {
+  const code = String((err as any)?.code || '').toLowerCase();
+  const msg = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+  return (
+    code.includes('permission-denied') ||
+    code.includes('unauthenticated') ||
+    code.includes('invalid-argument') ||
+    msg.includes('permission') ||
+    msg.includes('insufficient permissions')
+  );
+};
+
+const compressLogoImage = (file: File): Promise<string> => {
+  return new Promise((resolve, reject) => {
+    if (!file.type.startsWith('image/')) {
+      reject(new Error('Please select a PNG, JPG, SVG, or WebP image file.'));
+      return;
+    }
+    if (file.size > 5 * 1024 * 1024) {
+      reject(new Error('Logo image must be under 5 MB.'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Could not read the selected image file.'));
+    reader.onload = () => {
+      const result = typeof reader.result === 'string' ? reader.result : '';
+      if (!result) {
+        reject(new Error('Empty image data.'));
+        return;
+      }
+      const img = new window.Image();
+      img.onerror = () => reject(new Error('Unsupported or corrupted image file.'));
+      img.onload = () => {
+        try {
+          const maxDim = 256;
+          const scale = Math.min(1, maxDim / Math.max(img.width || maxDim, img.height || maxDim));
+          const targetW = Math.max(32, Math.round((img.width || maxDim) * scale));
+          const targetH = Math.max(32, Math.round((img.height || maxDim) * scale));
+          const canvas = document.createElement('canvas');
+          canvas.width = targetW;
+          canvas.height = targetH;
+          const ctx = canvas.getContext('2d');
+          if (!ctx) {
+            resolve(result);
+            return;
+          }
+          ctx.clearRect(0, 0, targetW, targetH);
+          ctx.drawImage(img, 0, 0, targetW, targetH);
+          const pngDataUrl = canvas.toDataURL('image/png');
+          if (pngDataUrl.length <= 160000) {
+            resolve(pngDataUrl);
+          } else {
+            resolve(canvas.toDataURL('image/jpeg', 0.85));
+          }
+        } catch {
+          resolve(result);
+        }
+      };
+      img.src = result;
+    };
+    reader.readAsDataURL(file);
+  });
 };
 
 const EmptyState = ({
@@ -618,11 +697,21 @@ const getDefaultAlertForm = (): Partial<AlertRule> => ({
   isActive: true
 });
 
-const getDefaultStaffForm = (): { email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string } => ({
+const getDefaultStaffForm = (): {
+  email: string;
+  role: UserRole;
+  displayName: string;
+  assignedStoreIds: string[];
+  canViewFinancialBreakdown: boolean;
+  canUploadLogo: boolean;
+  tempPassword?: string;
+} => ({
   email: '',
   role: 'employee',
   displayName: '',
   assignedStoreIds: [],
+  canViewFinancialBreakdown: true,
+  canUploadLogo: false,
   tempPassword: ''
 });
 
@@ -631,9 +720,19 @@ const getDefaultStoreForm = (): Partial<Store> => ({
   location: ''
 });
 
+const getDefaultGuestStore = (): Store => ({
+  id: 'guest-store-main',
+  userId: 'guest',
+  name: 'Main Store',
+  location: 'Guest Workspace',
+  createdAt: new Date().toISOString()
+});
+
 export default function App() {
+  const initialGuestMode = safeStorage.get('rowina_guest_mode', 'false') === 'true';
   const [user, setUser] = useState<User | null>(null);
   const [isAuthReady, setIsAuthReady] = useState(false);
+  const [isGuestMode, setIsGuestMode] = useState<boolean>(() => initialGuestMode);
   const [globalError, setGlobalError] = useState<string | null>(null);
   const [globalSuccess, setGlobalSuccess] = useState<string | null>(null);
   const [isLoggingIn, setIsLoggingIn] = useState(false);
@@ -643,7 +742,7 @@ export default function App() {
   const [verificationCode, setVerificationCode] = useState('');
   const [confirmationResult, setConfirmationResult] = useState<any>(null);
   const [emailForm, setEmailForm] = useState({ email: '', password: '', username: '' });
-  const [showAuthScreen, setShowAuthScreen] = useState(true);
+  const [showAuthScreen, setShowAuthScreen] = useState(() => !initialGuestMode);
   const [loginError, setLoginError] = useState<string | null>(null);
   const [showCredentialHelpActions, setShowCredentialHelpActions] = useState(false);
   const [showPassword, setShowPassword] = useState(false);
@@ -656,7 +755,7 @@ export default function App() {
   const initialCachedUid = safeStorage.get('rowina_last_uid', '');
   const initialCache: CachedAccountSnapshot = initialCachedUid
     ? safeStorage.getJSON<CachedAccountSnapshot>(`rowina_backup_cache_${initialCachedUid}`, {})
-    : {};
+    : (initialGuestMode ? safeStorage.getJSON<CachedAccountSnapshot>('rowina_guest_workspace', {}) : {});
 
   const [activeTab, setActiveTab] = useState<Tab>(() => {
     const saved = safeStorage.get('rowina_active_tab', 'portfolio') as Tab;
@@ -681,7 +780,7 @@ export default function App() {
     return allowed.includes(saved as PaymentMethod | 'ALL') ? (saved as PaymentMethod | 'ALL') : 'ALL';
   });
   const [userProfile, setUserProfile] = useState<UserProfile | null>(() => initialCache.userProfile ?? null);
-  const [userRole, setUserRole] = useState<UserRole>(() => initialCache.userProfile?.role || 'employee');
+  const [userRole, setUserRole] = useState<UserRole>(() => initialCache.userProfile?.role || (initialGuestMode ? 'executive' : 'employee'));
   const [currencyCode, setCurrencyCode] = useState(() => safeStorage.get('rowina_currency', 'USD'));
   const [dailySalesGoal, setDailySalesGoal] = useState<string>(() => safeStorage.get('rowina_daily_sales_goal', ''));
   const [dailyGoals, setDailyGoals] = useState<DailySalesGoal[]>(() => {
@@ -740,7 +839,29 @@ export default function App() {
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [isRestoringBackup, setIsRestoringBackup] = useState(false);
   const backupFileInputRef = React.useRef<HTMLInputElement | null>(null);
+  const logoFileInputRef = React.useRef<HTMLInputElement | null>(null);
   const wasAuthenticatedRef = React.useRef<boolean>(false);
+  const creatingProfileForUidRef = React.useRef<string | null>(null);
+
+  // Offline Access & Automatic Cloud Sync State
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [offlineSyncQueue, setOfflineSyncQueue] = useState<OfflineSyncItem[]>(() => {
+    const queueKey = initialCachedUid ? `rowina_offline_sync_queue_${initialCachedUid}` : 'rowina_offline_sync_queue_local';
+    const raw = safeStorage.getJSON<OfflineSyncItem[]>(queueKey, []);
+    return Array.isArray(raw) ? raw : [];
+  });
+  const [isSyncingQueue, setIsSyncingQueue] = useState(false);
+  const isSyncingQueueRef = React.useRef(false);
+  const offlineSyncQueueRef = React.useRef<OfflineSyncItem[]>(offlineSyncQueue);
+  const userUidRef = React.useRef<string | null>(null);
+
+  // Custom Business Logo (stored locally & rendered on header + printable/PDF receipts)
+  const [businessLogo, setBusinessLogo] = useState<string>(() => {
+    const specificKey = initialCachedUid ? `rowina_business_logo_${initialCachedUid}` : '';
+    return (specificKey ? safeStorage.get(specificKey, '') : '') || safeStorage.get('rowina_business_logo_default', '');
+  });
 
   useEffect(() => {
     safeStorage.setJSON('rowina_lock_config', {
@@ -814,8 +935,18 @@ export default function App() {
     return () => document.removeEventListener('visibilitychange', handleVisibilityChange);
   }, [appLockConfig.configured, appLockConfig.type]);
 
-  const [stores, setStores] = useState<Store[]>(() => (Array.isArray(initialCache.stores) ? initialCache.stores : []));
-  const [selectedStoreId, setSelectedStoreId] = useState<string | 'ALL'>(() => safeStorage.get('rowina_selected_store_id', 'ALL') || 'ALL');
+  const [stores, setStores] = useState<Store[]>(() => {
+    if (Array.isArray(initialCache.stores) && initialCache.stores.length > 0) return initialCache.stores;
+    return initialGuestMode ? [getDefaultGuestStore()] : [];
+  });
+  const [selectedStoreId, setSelectedStoreId] = useState<string | 'ALL'>(() => {
+    const saved = safeStorage.get('rowina_selected_store_id', 'ALL') || 'ALL';
+    if (initialGuestMode && saved === 'ALL') {
+      const firstGuestStore = (Array.isArray(initialCache.stores) && initialCache.stores[0]?.id) || 'guest-store-main';
+      return firstGuestStore;
+    }
+    return saved;
+  });
   const [products, setProducts] = useState<Product[]>(() => (Array.isArray(initialCache.products) ? initialCache.products : []));
   const [sales, setSales] = useState<Sale[]>(() => (Array.isArray(initialCache.sales) ? initialCache.sales : []));
   const [expenses, setExpenses] = useState<Expense[]>(() => (Array.isArray(initialCache.expenses) ? initialCache.expenses : []));
@@ -898,7 +1029,15 @@ export default function App() {
     loadDatedDraft('rowina_draft_invoice', getDefaultInvoiceForm, (d) => Boolean((d.clientName || '').trim() || (d.items && d.items.length > 0)))
   );
   const [alertForm, setAlertForm] = useState<Partial<AlertRule>>(() => safeStorage.getJSON('rowina_draft_alert', getDefaultAlertForm()));
-  const [staffForm, setStaffForm] = useState<{ email: string; role: UserRole; displayName: string; assignedStoreIds: string[]; tempPassword?: string }>(() => ({
+  const [staffForm, setStaffForm] = useState<{
+    email: string;
+    role: UserRole;
+    displayName: string;
+    assignedStoreIds: string[];
+    canViewFinancialBreakdown: boolean;
+    canUploadLogo: boolean;
+    tempPassword?: string;
+  }>(() => ({
     ...getDefaultStaffForm(),
     ...safeStorage.getJSON('rowina_draft_staff', {}),
     tempPassword: ''
@@ -938,6 +1077,7 @@ export default function App() {
   });
   const [modalSearch, setModalSearch] = useState('');
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showStaffPassword, setShowStaffPassword] = useState(false);
   const [productsSearch, setProductsSearch] = useState(() => safeStorage.get('rowina_search_products', ''));
   const [receiptsSearch, setReceiptsSearch] = useState(() => safeStorage.get('rowina_search_receipts', ''));
 
@@ -1197,16 +1337,52 @@ export default function App() {
     setEditingStaff(null);
     setEditingStore(null);
     setModalSearch('');
+    setShowStaffPassword(false);
+    setGlobalError(null);
     safeStorage.set('rowina_open_create_modal', '');
   };
 
   const requireAuth = (action: () => void) => {
-    if (!user) {
+    if (!user && !isGuestMode) {
       setAuthMode('signup');
       setShowAuthScreen(true);
       return;
     }
     action();
+  };
+
+  const enterGuestMode = () => {
+    safeStorage.set('rowina_guest_mode', 'true');
+    setIsGuestMode(true);
+    setUserRole('executive');
+    setUserProfile(null);
+    const savedGuest = safeStorage.getJSON<CachedAccountSnapshot>('rowina_guest_workspace', {});
+    const loadedStores = Array.isArray(savedGuest.stores) && savedGuest.stores.length > 0
+      ? savedGuest.stores
+      : [getDefaultGuestStore()];
+    setStores(loadedStores);
+    setProducts(Array.isArray(savedGuest.products) ? savedGuest.products : []);
+    setSales(Array.isArray(savedGuest.sales) ? savedGuest.sales : []);
+    setExpenses(Array.isArray(savedGuest.expenses) ? savedGuest.expenses : []);
+    setRestocks(Array.isArray(savedGuest.restocks) ? savedGuest.restocks : []);
+    setClients(Array.isArray(savedGuest.clients) ? savedGuest.clients : []);
+    setClientTransactions(Array.isArray(savedGuest.clientTransactions) ? savedGuest.clientTransactions : []);
+    setQuotations(Array.isArray(savedGuest.quotations) ? savedGuest.quotations : []);
+    setInvoices(Array.isArray(savedGuest.invoices) ? savedGuest.invoices : []);
+    setAlerts(Array.isArray(savedGuest.alerts) ? savedGuest.alerts : []);
+    setTriggeredAlerts(Array.isArray(savedGuest.triggeredAlerts) ? savedGuest.triggeredAlerts : []);
+    if (Array.isArray(savedGuest.dailyGoals)) {
+      setDailyGoals(savedGuest.dailyGoals);
+    }
+    setSelectedStoreId(prev =>
+      prev && prev !== 'ALL' && loadedStores.some(s => s.id === prev) ? prev : loadedStores[0].id
+    );
+    if (activeTab === 'staff' || activeTab === 'subscription') {
+      setActiveTab('portfolio');
+    }
+    setLoginError(null);
+    setShowAuthScreen(false);
+    setGlobalSuccess('Guest Mode active — workspace data saves locally on this device.');
   };
 
   const getDayStats = (date: Date) => {
@@ -1246,8 +1422,12 @@ export default function App() {
 
         if (currentUser) {
           const prevUid = safeStorage.get('rowina_last_uid', '');
-          if (prevUid && prevUid !== currentUser.uid) {
-            safeStorage.remove(`rowina_backup_cache_${prevUid}`);
+          const wasGuestSession = safeStorage.get('rowina_guest_mode', 'false') === 'true';
+          safeStorage.remove('rowina_guest_mode');
+          setIsGuestMode(false);
+          setShowAuthScreen(false);
+          if ((prevUid && prevUid !== currentUser.uid) || (!prevUid && wasGuestSession)) {
+            if (prevUid) safeStorage.remove(`rowina_backup_cache_${prevUid}`);
             setStores([]);
             setProducts([]);
             setSales([]);
@@ -1261,6 +1441,7 @@ export default function App() {
             setTriggeredAlerts([]);
             setStaff([]);
             setUserProfile(null);
+            setOfflineSyncQueue([]);
           }
           safeStorage.set('rowina_last_uid', currentUser.uid);
           wasAuthenticatedRef.current = true;
@@ -1308,12 +1489,17 @@ export default function App() {
                 ...cleanData,
                 role: effectiveRole,
                 ownerId: effectiveOwnerId,
+                canViewFinancialBreakdown: data.canViewFinancialBreakdown !== false,
+                canUploadLogo: effectiveRole === 'executive',
                 id: userDoc.id,
                 tutorialCompleted: effectiveTutorialCompleted
               });
               setUserRole(effectiveRole);
 
               const backfillUpdates: Record<string, any> = {};
+              if (!data.role) {
+                backfillUpdates.role = effectiveRole;
+              }
               if (!data.ownerId && effectiveRole === 'executive') {
                 backfillUpdates.ownerId = currentUser.uid;
               }
@@ -1324,91 +1510,140 @@ export default function App() {
                 updateDoc(userDocRef, backfillUpdates).catch(err => console.warn("Failed to backfill user profile:", err));
               }
 
-              if (effectiveRole === 'employee' && activeTab === 'portfolio') {
+              if (effectiveRole === 'employee' && activeTab === 'portfolio' && data.canViewFinancialBreakdown === false) {
                 setActiveTab('store');
               }
             } else {
-              // Check if pre-authorized email configuration exists
-              let emailDocData: UserProfile | null = null;
-              if (currentUser.email) {
+              if (creatingProfileForUidRef.current === currentUser.uid) {
+                return;
+              }
+              creatingProfileForUidRef.current = currentUser.uid;
+              try {
+                // Check if pre-authorized email configuration exists
+                let emailDocData: UserProfile | null = null;
+                if (currentUser.email) {
+                  try {
+                    const emailDoc = await getDoc(emailDocRef);
+                    if (emailDoc.exists()) {
+                      emailDocData = emailDoc.data() as UserProfile;
+                    }
+                  } catch {
+                    // Email pre-auth doc check is optional
+                  }
+                }
+
+                // Peek server-side staff invite metadata non-destructively before profile write
+                let pendingInvite: {
+                  ownerId?: string;
+                  displayName?: string;
+                  role?: UserRole;
+                  assignedStoreIds?: string[];
+                  canViewFinancialBreakdown?: boolean;
+                  canUploadLogo?: boolean;
+                } | null = null;
+                let idToken = '';
                 try {
-                  const emailDoc = await getDoc(emailDocRef);
-                  if (emailDoc.exists()) {
-                    emailDocData = emailDoc.data() as UserProfile;
+                  idToken = await currentUser.getIdToken();
+                  const invResp = await fetch('/api/staff/consume-invite', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${idToken}`
+                    },
+                    body: JSON.stringify({ peekOnly: true })
+                  });
+                  if (invResp.ok) {
+                    const invJson = await invResp.json();
+                    if (invJson?.found) {
+                      pendingInvite = invJson;
+                    }
                   }
                 } catch {
-                  // Email pre-auth doc check is optional
+                  // optional backend invite peek
                 }
-              }
 
-              // Consume any server-side staff invite metadata if present
-              let consumedInvite: { ownerId?: string; displayName?: string; role?: UserRole; assignedStoreIds?: string[] } | null = null;
-              try {
-                const token = await currentUser.getIdToken();
-                const invResp = await fetch('/api/staff/consume-invite', {
-                  method: 'POST',
-                  headers: { Authorization: `Bearer ${token}` }
-                });
-                if (invResp.ok) {
-                  const invJson = await invResp.json();
-                  if (invJson?.found) {
-                    consumedInvite = invJson;
+                const role: UserRole = emailDocData?.role || pendingInvite?.role || 'executive';
+                const displayName = emailDocData?.displayName || pendingInvite?.displayName || currentUser.displayName || '';
+                const assignedStoreIds = Array.isArray(emailDocData?.assignedStoreIds)
+                  ? emailDocData.assignedStoreIds
+                  : (Array.isArray(pendingInvite?.assignedStoreIds) ? pendingInvite.assignedStoreIds : []);
+                const resolvedOwnerId = emailDocData?.ownerId || pendingInvite?.ownerId || (role === 'executive' ? currentUser.uid : undefined);
+                const resolvedBreakdownPerm =
+                  emailDocData?.canViewFinancialBreakdown !== undefined
+                    ? emailDocData.canViewFinancialBreakdown
+                    : (pendingInvite?.canViewFinancialBreakdown !== false);
+                const resolvedLogoPerm = role === 'executive';
+
+                // Omit undefined properties and never store plaintext tempPassword in Firestore
+                const profilePayload: Record<string, any> = {
+                  email: currentUser.email || '',
+                  role,
+                  displayName,
+                  assignedStoreIds,
+                  canViewFinancialBreakdown: resolvedBreakdownPerm,
+                  canUploadLogo: resolvedLogoPerm,
+                  notificationsEnabled: true,
+                  lowStockSoundEnabled: true,
+                  tutorialCompleted: false
+                };
+                if (resolvedOwnerId) {
+                  profilePayload.ownerId = resolvedOwnerId;
+                }
+
+                const newProfile: UserProfile = {
+                  id: currentUser.uid,
+                  email: profilePayload.email,
+                  role,
+                  displayName,
+                  assignedStoreIds,
+                  ownerId: resolvedOwnerId,
+                  canViewFinancialBreakdown: resolvedBreakdownPerm,
+                  canUploadLogo: resolvedLogoPerm,
+                  notificationsEnabled: true,
+                  lowStockSoundEnabled: true,
+                  tutorialCompleted: false
+                };
+
+                try {
+                  await setDoc(userDocRef, profilePayload);
+                  if (pendingInvite && idToken) {
+                    fetch('/api/staff/consume-invite', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${idToken}`
+                      },
+                      body: JSON.stringify({ peekOnly: false })
+                    }).catch(() => {});
                   }
+                  if (emailDocData && currentUser.email) {
+                    deleteDoc(emailDocRef).catch(() => {});
+                  }
+                } catch (err) {
+                  console.warn("Failed to create initial user profile:", err);
                 }
-              } catch {
-                // optional backend invite consumption
-              }
-
-              const role: UserRole = emailDocData?.role || consumedInvite?.role || 'executive';
-              const displayName = emailDocData?.displayName || consumedInvite?.displayName || currentUser.displayName || '';
-              const assignedStoreIds = Array.isArray(emailDocData?.assignedStoreIds)
-                ? emailDocData.assignedStoreIds
-                : (Array.isArray(consumedInvite?.assignedStoreIds) ? consumedInvite.assignedStoreIds : []);
-              const resolvedOwnerId = emailDocData?.ownerId || consumedInvite?.ownerId || (role === 'executive' ? currentUser.uid : undefined);
-
-              // Omit undefined properties and never store plaintext tempPassword in Firestore
-              const profilePayload: Record<string, any> = {
-                email: currentUser.email || '',
-                role,
-                displayName,
-                assignedStoreIds,
-                notificationsEnabled: true,
-                lowStockSoundEnabled: true,
-                tutorialCompleted: false
-              };
-              if (resolvedOwnerId) {
-                profilePayload.ownerId = resolvedOwnerId;
-              }
-
-              const newProfile: UserProfile = {
-                id: currentUser.uid,
-                email: profilePayload.email,
-                role,
-                displayName,
-                assignedStoreIds,
-                ownerId: resolvedOwnerId,
-                notificationsEnabled: true,
-                lowStockSoundEnabled: true,
-                tutorialCompleted: false
-              };
-
-              try {
-                await setDoc(userDocRef, profilePayload);
-                if (emailDocData && currentUser.email) {
-                  deleteDoc(emailDocRef).catch(() => {});
+                setUserProfile(newProfile);
+                setUserRole(role);
+              } finally {
+                if (creatingProfileForUidRef.current === currentUser.uid) {
+                  creatingProfileForUidRef.current = null;
                 }
-              } catch (err) {
-                console.warn("Failed to create initial user profile:", err);
               }
-              setUserProfile(newProfile);
-              setUserRole(role);
             }
           }, (error) => {
             console.warn("User profile realtime sync warning:", error);
           });
         } else {
-          setUserRole('employee');
+          const guestActive = safeStorage.get('rowina_guest_mode', 'false') === 'true';
           setUserProfile(null);
+          if (guestActive) {
+            setIsGuestMode(true);
+            setUserRole('executive');
+            setShowAuthScreen(false);
+            setStores(prev => (prev.length > 0 ? prev : [getDefaultGuestStore()]));
+          } else {
+            setUserRole('employee');
+          }
         }
       } catch (globalAuthError) {
         console.warn("Global auth error:", globalAuthError);
@@ -1449,9 +1684,9 @@ export default function App() {
     }
   }, [isAuthReady, user]);
 
-  // Mirror synced account collections to localStorage continuously so refresh/restart never blanks or loses data
+  // Mirror synced account collections (or local Guest workspace) continuously so refresh/restart never loses data
   useEffect(() => {
-    if (!user?.uid) return;
+    if (!user?.uid && !isGuestMode) return;
     const nowIso = new Date().toISOString();
     const snapshot: CachedAccountSnapshot = {
       stores,
@@ -1470,10 +1705,15 @@ export default function App() {
       userProfile,
       updatedAt: nowIso
     };
-    safeStorage.setJSON(`rowina_backup_cache_${user.uid}`, snapshot);
+    if (user?.uid) {
+      safeStorage.setJSON(`rowina_backup_cache_${user.uid}`, snapshot);
+    } else if (isGuestMode) {
+      safeStorage.setJSON('rowina_guest_workspace', snapshot);
+    }
     safeStorage.set('rowina_last_autosave_at', nowIso);
   }, [
     user?.uid,
+    isGuestMode,
     stores,
     products,
     sales,
@@ -1490,9 +1730,254 @@ export default function App() {
     userProfile
   ]);
 
-  const accountOwnerId = userProfile?.ownerId || user?.uid || '';
+  const accountOwnerId = userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : '');
   const assignedStoreIdsKey = (userProfile?.assignedStoreIds || []).join(',');
   const isProfileLoaded = Boolean(userProfile);
+  const canAccessPeriodBreakdown = userRole === 'executive' || isGuestMode || userProfile?.canViewFinancialBreakdown !== false;
+  const isLimitedBreakdownView = userRole === 'employee' && !isGuestMode;
+  const canManageBusinessLogo = userRole === 'executive' || isGuestMode;
+
+  useEffect(() => {
+    if (!canAccessPeriodBreakdown && isPortfolioBreakdownOpen) {
+      setIsPortfolioBreakdownOpen(false);
+    }
+  }, [canAccessPeriodBreakdown, isPortfolioBreakdownOpen]);
+
+  // Sync custom business logo key when account changes
+  useEffect(() => {
+    const ownerKey = accountOwnerId || user?.uid || 'default';
+    const stored = safeStorage.get(`rowina_business_logo_${ownerKey}`, '') || safeStorage.get('rowina_business_logo_default', '');
+    if (stored !== businessLogo && stored) {
+      setBusinessLogo(stored);
+    }
+  }, [accountOwnerId, user?.uid]);
+
+  const handleUploadBusinessLogo = async (file: File) => {
+    if (!canManageBusinessLogo) {
+      setGlobalError('Business logo upload is restricted to executives.');
+      return;
+    }
+    try {
+      setGlobalError(null);
+      const dataUrl = await compressLogoImage(file);
+      const ownerKey = accountOwnerId || user?.uid || 'default';
+      safeStorage.set(`rowina_business_logo_${ownerKey}`, dataUrl);
+      safeStorage.set('rowina_business_logo_default', dataUrl);
+      setBusinessLogo(dataUrl);
+      setGlobalSuccess('Business logo saved and applied to your header & receipts.');
+    } catch (err) {
+      setGlobalError(err instanceof Error ? err.message : 'Failed to load logo image.');
+    }
+  };
+
+  const handleRemoveBusinessLogo = () => {
+    if (!canManageBusinessLogo) {
+      setGlobalError('Business logo management is restricted to executives.');
+      return;
+    }
+    const ownerKey = accountOwnerId || user?.uid || 'default';
+    safeStorage.remove(`rowina_business_logo_${ownerKey}`);
+    safeStorage.remove('rowina_business_logo_default');
+    setBusinessLogo('');
+    setGlobalSuccess('Custom business logo removed.');
+  };
+
+  // Persist offline sync queue per signed-in user & keep refs live for background auto-sync
+  useEffect(() => {
+    offlineSyncQueueRef.current = offlineSyncQueue;
+    const queueKey = user?.uid ? `rowina_offline_sync_queue_${user.uid}` : 'rowina_offline_sync_queue_local';
+    safeStorage.setJSON(queueKey, offlineSyncQueue);
+  }, [offlineSyncQueue, user?.uid]);
+
+  useEffect(() => {
+    userUidRef.current = user?.uid || null;
+  }, [user?.uid]);
+
+  useEffect(() => {
+    if (!user?.uid) return;
+    const saved = safeStorage.getJSON<OfflineSyncItem[]>(`rowina_offline_sync_queue_${user.uid}`, []);
+    if (Array.isArray(saved) && saved.length > 0) {
+      setOfflineSyncQueue(prev => {
+        const merged = new Map<string, OfflineSyncItem>();
+        saved.forEach(item => { if (item?.id) merged.set(item.id, item); });
+        prev.forEach(item => { if (item?.id) merged.set(item.id, item); });
+        return Array.from(merged.values());
+      });
+    }
+  }, [user?.uid]);
+
+  const applyOfflineWriteOps = async (ops: OfflineWriteOp[]) => {
+    for (let i = 0; i < ops.length; i += 400) {
+      const chunk = ops.slice(i, i + 400);
+      const batch = writeBatch(db);
+      chunk.forEach((entry) => {
+        const targetRef = doc(db, entry.collection, entry.id);
+        if (entry.op === 'set') {
+          batch.set(targetRef, entry.data, { merge: true });
+        } else if (entry.op === 'update') {
+          batch.set(targetRef, entry.data, { merge: true });
+        } else if (entry.op === 'delete') {
+          batch.delete(targetRef);
+        }
+      });
+      await batch.commit();
+    }
+  };
+
+  const flushOfflineQueue = async () => {
+    if (isSyncingQueueRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const activeUid = userUidRef.current;
+    const snapshotQueue = [...offlineSyncQueueRef.current];
+    if (!activeUid || snapshotQueue.length === 0) return;
+
+    isSyncingQueueRef.current = true;
+    setIsSyncingQueue(true);
+    let syncedCount = 0;
+    const failedIds = new Set<string>();
+
+    try {
+      for (const item of snapshotQueue) {
+        try {
+          await withTimeout(applyOfflineWriteOps(item.ops), 8000, 'Cloud sync timed out.');
+          syncedCount += 1;
+        } catch (err) {
+          if (isFatalFirestoreError(err)) {
+            console.warn('Queued sync item rejected by Firestore:', item.label, err);
+          } else {
+            failedIds.add(item.id);
+          }
+        }
+      }
+      const processedIds = new Set(snapshotQueue.filter(i => !failedIds.has(i.id)).map(i => i.id));
+      if (processedIds.size > 0) {
+        setOfflineSyncQueue(prev => prev.filter(item => !processedIds.has(item.id)));
+      }
+      if (syncedCount > 0) {
+        setGlobalSuccess(`Automatically synced ${syncedCount} offline ${syncedCount === 1 ? 'entry' : 'entries'} to cloud.`);
+      }
+    } finally {
+      isSyncingQueueRef.current = false;
+      setIsSyncingQueue(false);
+    }
+  };
+
+  useEffect(() => {
+    const syncNetworkAndFlush = () => {
+      const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine : true;
+      setIsOnline(onlineNow);
+      if (onlineNow && userUidRef.current && offlineSyncQueueRef.current.length > 0 && !isSyncingQueueRef.current) {
+        setTimeout(() => {
+          flushOfflineQueue();
+        }, 300);
+      }
+    };
+    const handleOnline = () => syncNetworkAndFlush();
+    const handleOffline = () => {
+      setIsOnline(false);
+    };
+    const handleFocusOrVisibility = () => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      syncNetworkAndFlush();
+    };
+    window.addEventListener('online', handleOnline);
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('focus', handleFocusOrVisibility);
+    document.addEventListener('visibilitychange', handleFocusOrVisibility);
+    return () => {
+      window.removeEventListener('online', handleOnline);
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('focus', handleFocusOrVisibility);
+      document.removeEventListener('visibilitychange', handleFocusOrVisibility);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!user?.uid || offlineSyncQueue.length === 0) return;
+
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    if (isOnline && !isSyncingQueueRef.current) {
+      debounceTimer = setTimeout(() => {
+        flushOfflineQueue();
+      }, 300);
+    }
+
+    const retryInterval = setInterval(() => {
+      const onlineNow = typeof navigator !== 'undefined' ? navigator.onLine : true;
+      setIsOnline(onlineNow);
+      if (onlineNow && userUidRef.current && offlineSyncQueueRef.current.length > 0 && !isSyncingQueueRef.current) {
+        flushOfflineQueue();
+      }
+    }, 8000);
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      clearInterval(retryInterval);
+    };
+  }, [isOnline, user?.uid, offlineSyncQueue.length]);
+
+  const commitOfflineFirst = async ({
+    label,
+    ops,
+    commitPromise,
+    onImmediateLocalUpdate,
+  }: {
+    label: string;
+    ops: OfflineWriteOp[];
+    commitPromise: () => Promise<any>;
+    onImmediateLocalUpdate: () => void;
+  }): Promise<{ queuedOffline: boolean }> => {
+    // 1. Update local state & local backup snapshot immediately ("update at once after entry")
+    onImmediateLocalUpdate();
+
+    if (!user?.uid) {
+      return { queuedOffline: false };
+    }
+
+    const queueId = `sync_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const queueEntry: OfflineSyncItem = {
+      id: queueId,
+      label,
+      createdAt: new Date().toISOString(),
+      ops,
+    };
+
+    const enqueue = () => {
+      setOfflineSyncQueue(prev => [...prev.filter(item => item.id !== queueId), queueEntry]);
+    };
+
+    // 2. Fire Firestore persistent-cache write right away
+    const writePromise = commitPromise();
+
+    // Auto-clear from our visual queue once Firestore's persistentLocalCache completes server ack
+    writePromise
+      .then(() => {
+        setOfflineSyncQueue(prev => prev.filter(item => item.id !== queueId));
+      })
+      .catch((err) => {
+        if (isFatalFirestoreError(err)) {
+          setOfflineSyncQueue(prev => prev.filter(item => item.id !== queueId));
+          handleFirestoreError(err, OperationType.WRITE, ops[0]?.collection || 'unknown');
+        }
+      });
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      enqueue();
+      return { queuedOffline: true };
+    }
+
+    try {
+      await withTimeout(writePromise, 2200, '__OFFLINE_OR_SLOW__');
+      return { queuedOffline: false };
+    } catch (err: any) {
+      if (isFatalFirestoreError(err)) {
+        throw err;
+      }
+      // Timeout / offline / transient disconnect: keep local state updated & queue for automatic sync later
+      enqueue();
+      return { queuedOffline: true };
+    }
+  };
 
   // Firestore Real-time Sync
   useEffect(() => {
@@ -1714,23 +2199,33 @@ export default function App() {
 
     try {
       if (trimmed === '' || numericVal === 0) {
-        setDailyGoals(prev => prev.filter(g => !(g.date === dateStr && g.storeId === storeKey)));
-        if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
-          setDailySalesGoal('');
-        }
-        if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
-          setCalendarGoalInput('');
-        }
-        if (user?.uid) {
-          try {
-            await withTimeout(deleteDoc(doc(db, 'dailySalesGoals', safeGoalId)), 8000, "Removing goal timed out.");
-          } catch (delErr: any) {
-            if (!String(delErr?.code || '').includes('not-found')) {
-              throw delErr;
+        const result = await commitOfflineFirst({
+          label: `Clear goal (${dateStr})`,
+          ops: [{ op: 'delete', collection: 'dailySalesGoals', id: safeGoalId }],
+          commitPromise: async () => {
+            try {
+              await deleteDoc(doc(db, 'dailySalesGoals', safeGoalId));
+            } catch (delErr: any) {
+              if (!String(delErr?.code || '').includes('not-found')) {
+                throw delErr;
+              }
+            }
+          },
+          onImmediateLocalUpdate: () => {
+            setDailyGoals(prev => prev.filter(g => !(g.date === dateStr && g.storeId === storeKey)));
+            if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
+              setDailySalesGoal('');
+            }
+            if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
+              setCalendarGoalInput('');
             }
           }
-        }
-        setGlobalSuccess(`Cleared sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')}.`);
+        });
+        setGlobalSuccess(
+          result.queuedOffline
+            ? `Cleared sales goal offline — auto-syncs when online.`
+            : `Cleared sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')}.`
+        );
       } else {
         const goalRecord: DailySalesGoal = {
           id: safeGoalId,
@@ -1740,21 +2235,29 @@ export default function App() {
           targetAmount: round(numericVal),
           updatedAt: new Date().toISOString()
         };
-        setDailyGoals(prev => [
-          ...prev.filter(g => !(g.id === safeGoalId || (g.date === dateStr && g.storeId === storeKey))),
-          goalRecord
-        ]);
-        if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
-          setDailySalesGoal('');
-        }
-        if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
-          setCalendarGoalInput('');
-        }
-        if (user?.uid) {
-          const { id: _ignoredId, ...payload } = goalRecord;
-          await withTimeout(setDoc(doc(db, 'dailySalesGoals', safeGoalId), payload), 8000, "Saving goal timed out.");
-        }
-        setGlobalSuccess(`Sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')} saved to Calendar.`);
+        const { id: _ignoredId, ...payload } = goalRecord;
+        const result = await commitOfflineFirst({
+          label: `Sales goal (${dateStr})`,
+          ops: [{ op: 'set', collection: 'dailySalesGoals', id: safeGoalId, data: payload }],
+          commitPromise: () => setDoc(doc(db, 'dailySalesGoals', safeGoalId), payload),
+          onImmediateLocalUpdate: () => {
+            setDailyGoals(prev => [
+              ...prev.filter(g => !(g.id === safeGoalId || (g.date === dateStr && g.storeId === storeKey))),
+              goalRecord
+            ]);
+            if (dateStr === format(new Date(), 'yyyy-MM-dd')) {
+              setDailySalesGoal('');
+            }
+            if (dateStr === format(selectedDate, 'yyyy-MM-dd')) {
+              setCalendarGoalInput('');
+            }
+          }
+        });
+        setGlobalSuccess(
+          result.queuedOffline
+            ? `Sales goal saved offline — auto-syncs when online.`
+            : `Sales goal for ${format(parseISO(dateStr), 'MMM dd, yyyy')} saved to Calendar.`
+        );
       }
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to save daily sales goal";
@@ -2106,11 +2609,22 @@ export default function App() {
               for (let i = 0; i < ops.length; i += 400) {
                 const batch = writeBatch(db);
                 ops.slice(i, i + 400).forEach(op => op(batch));
-                await withTimeout(batch.commit(), 15000, 'Restoring backup to cloud timed out.');
+                if (typeof navigator !== 'undefined' && !navigator.onLine) {
+                  batch.commit().catch(() => {});
+                } else {
+                  await Promise.race([
+                    batch.commit(),
+                    new Promise<void>((resolve) => setTimeout(resolve, 3500))
+                  ]);
+                }
               }
             }
 
-            setGlobalSuccess(`Restored ${totalCount} records from backup.`);
+            setGlobalSuccess(
+              typeof navigator !== 'undefined' && !navigator.onLine
+                ? `Restored ${totalCount} records offline — will sync to cloud when connected.`
+                : `Restored ${totalCount} records from backup.`
+            );
           } catch (err) {
             const msg = err instanceof Error ? err.message : 'Failed to restore backup.';
             setGlobalError(msg);
@@ -2289,7 +2803,7 @@ export default function App() {
           if (!alreadyTriggered) {
             newTriggered.push({
               id: Math.random().toString(36).substr(2, 9),
-              userId: userProfile?.ownerId || user?.uid || '',
+              userId: userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : ''),
               storeId: alert.storeId,
               ruleId: alert.id,
               message: `CRITICAL: ${product.name} stock reached ${product.stockQuantity} (Threshold: ${alert.threshold})`,
@@ -2305,7 +2819,7 @@ export default function App() {
           if (!alreadyTriggered) {
             newTriggered.push({
               id: Math.random().toString(36).substr(2, 9),
-              userId: userProfile?.ownerId || user?.uid || '',
+              userId: userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : ''),
               storeId: alert.storeId,
               ruleId: alert.id,
               message: `OBJECTIVE REACHED: Sales target of ${f(alert.threshold)} achieved! Current: ${f(totalSales)}`,
@@ -2320,7 +2834,7 @@ export default function App() {
           if (!alreadyTriggered) {
             newTriggered.push({
               id: Math.random().toString(36).substr(2, 9),
-              userId: userProfile?.ownerId || user?.uid || '',
+              userId: userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : ''),
               storeId: alert.storeId,
               ruleId: alert.id,
               message: `MARGIN ALERT: Current profit margin (${stats.current.margin.toFixed(1)}%) is below threshold (${alert.threshold}%)`,
@@ -2343,7 +2857,7 @@ export default function App() {
             if (!alreadyTriggered) {
               newTriggered.push({
                 id: Math.random().toString(36).substr(2, 9),
-                userId: userProfile?.ownerId || user?.uid || '',
+                userId: userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : ''),
                 storeId: alert.storeId,
                 ruleId: alert.id,
                 message: `VELOCITY ALERT: ${product.name} is selling fast! ${productSalesLast24h} units sold in last 24h.`,
@@ -2363,7 +2877,7 @@ export default function App() {
         if (!alreadyTriggered) {
           newTriggered.push({
             id: `stock-${product.id}-${Date.now()}`,
-            userId: userProfile?.ownerId || user?.uid || '',
+            userId: userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : ''),
             storeId: product.storeId,
             ruleId: 'manual-stock',
             message: `STOCK ALERT: ${product.name} is low (${product.stockQuantity} ${product.unit} left). Threshold set at ${product.lowStockThreshold}.`,
@@ -2380,11 +2894,7 @@ export default function App() {
         playLowStockAlertSound();
       }
 
-      const batch = writeBatch(db);
       newTriggered.forEach(alert => {
-        const alertRef = doc(collection(db, 'triggeredAlerts'));
-        batch.set(alertRef, alert);
-
         // Send actual browser device notification if enabled
         if (userProfile?.externalNotificationsEnabled && "Notification" in window && Notification.permission === "granted") {
           try {
@@ -2397,9 +2907,20 @@ export default function App() {
           }
         }
       });
+
+      if (!user?.uid) {
+        setTriggeredAlerts(prev => [...prev, ...newTriggered]);
+        return;
+      }
+
+      const batch = writeBatch(db);
+      newTriggered.forEach(alert => {
+        const alertRef = doc(collection(db, 'triggeredAlerts'));
+        batch.set(alertRef, alert);
+      });
       batch.commit().catch(err => handleFirestoreError(err, OperationType.CREATE, 'triggeredAlerts'));
     }
-  }, [products, sales, alerts, stats]);
+  }, [products, sales, alerts, stats, isGuestMode, user?.uid]);
 
   const chartData = useMemo(() => {
     const last7Days = Array.from({ length: 7 }, (_, i) => {
@@ -2512,7 +3033,7 @@ export default function App() {
       const storeId = selectedStoreId === 'ALL' ? (editingProduct?.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
-      const ownerId = accountOwnerId || user?.uid;
+      const ownerId = accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       if (!ownerId) throw new Error("User identity not verified.");
 
       const payload = {
@@ -2529,17 +3050,29 @@ export default function App() {
 
       if (editingProduct) {
         const docRef = doc(db, 'products', editingProduct.id);
-        await withTimeout(updateDoc(docRef, payload), 8000, "Saving product timed out. Please try again.");
         const updatedId = editingProduct.id;
-        setProducts(prev => prev.map(p => p.id === updatedId ? { ...payload, id: updatedId } as Product : p));
-        setEditingProduct(null);
-        setGlobalSuccess(`Product "${trimmedName}" updated.`);
+        const result = await commitOfflineFirst({
+          label: `Update product: ${trimmedName}`,
+          ops: [{ op: 'update', collection: 'products', id: updatedId, data: payload }],
+          commitPromise: () => updateDoc(docRef, payload),
+          onImmediateLocalUpdate: () => {
+            setProducts(prev => prev.map(p => p.id === updatedId ? { ...payload, id: updatedId } as Product : p));
+            setEditingProduct(null);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Product "${trimmedName}" updated offline — auto-syncs when online.` : `Product "${trimmedName}" updated.`);
       } else {
         const colRef = collection(db, 'products');
         const newDocRef = doc(colRef);
-        await withTimeout(setDoc(newDocRef, payload), 8000, "Creating product timed out. Please try again.");
-        setProducts(prev => [...prev.filter(p => p.id !== newDocRef.id), { ...payload, id: newDocRef.id } as Product]);
-        setGlobalSuccess(`Product "${trimmedName}" added.`);
+        const result = await commitOfflineFirst({
+          label: `Add product: ${trimmedName}`,
+          ops: [{ op: 'set', collection: 'products', id: newDocRef.id, data: payload }],
+          commitPromise: () => setDoc(newDocRef, payload),
+          onImmediateLocalUpdate: () => {
+            setProducts(prev => [...prev.filter(p => p.id !== newDocRef.id), { ...payload, id: newDocRef.id } as Product]);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Product "${trimmedName}" added offline — auto-syncs when online.` : `Product "${trimmedName}" added.`);
       }
       if (!editingProduct) {
         const fresh = getDefaultProductForm();
@@ -2563,7 +3096,7 @@ export default function App() {
     setGlobalError(null);
     setGlobalSuccess(null);
     try {
-      const ownerId = userProfile?.ownerId || user?.uid;
+      const ownerId = accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       if (!ownerId) throw new Error("User identity not verified.");
       if (!targetStoreId) throw new Error("Please select or create a store first.");
 
@@ -2582,12 +3115,25 @@ export default function App() {
         addedQuantity: number;
         buyingPrice: number;
         sellingPrice?: number;
+        unit?: string;
       }>();
       const restockEntries: Array<{ productId: string; quantity: number; unitCost: number }> = [];
 
+      // Pass 1: aggregate all new items to create first so out-of-order restocks never miss createsByKey
       for (const row of rows) {
+        if (row.action !== 'create') continue;
         const key = row.name.trim().toLowerCase();
-        if (row.action === 'create') {
+        const existingCreate = createsByKey.get(key);
+        if (existingCreate) {
+          existingCreate.stockQuantity += row.quantity;
+          existingCreate.buyingPrice = row.buyingPrice;
+          if (!row.sellingPriceAuto) {
+            existingCreate.sellingPrice = row.sellingPrice;
+          }
+          if ((!existingCreate.unit || existingCreate.unit === 'pcs') && row.unit) {
+            existingCreate.unit = row.unit.slice(0, 20);
+          }
+        } else {
           createsByKey.set(key, {
             name: row.name.trim().slice(0, 100),
             category: (row.category || 'General').slice(0, 50),
@@ -2597,52 +3143,67 @@ export default function App() {
             sellingPrice: row.sellingPrice,
             lowStockThreshold: row.lowStockThreshold
           });
-        } else if (row.action === 'restock') {
-          if (row.matchedProduct) {
-            const existing = updatesByProductId.get(row.matchedProduct.id);
-            if (existing) {
-              existing.addedQuantity += row.quantity;
-              existing.buyingPrice = row.buyingPrice;
-              if (!row.sellingPriceAuto) {
-                existing.sellingPrice = row.sellingPrice;
-              }
-            } else {
-              updatesByProductId.set(row.matchedProduct.id, {
-                product: row.matchedProduct,
-                addedQuantity: row.quantity,
-                buyingPrice: row.buyingPrice,
-                sellingPrice: row.sellingPriceAuto ? undefined : row.sellingPrice
-              });
-            }
-            if (row.quantity > 0) {
-              restockEntries.push({
-                productId: row.matchedProduct.id,
-                quantity: row.quantity,
-                unitCost: row.buyingPrice
-              });
-            }
-          } else if (createsByKey.has(key)) {
-            const pending = createsByKey.get(key)!;
-            pending.stockQuantity += row.quantity;
-            pending.buyingPrice = row.buyingPrice;
+        }
+      }
+
+      // Pass 2: process all restock rows against existing products or newly created CSV items
+      for (const row of rows) {
+        if (row.action !== 'restock') continue;
+        const key = row.name.trim().toLowerCase();
+        if (row.matchedProduct) {
+          const existing = updatesByProductId.get(row.matchedProduct.id);
+          const candidateUnit = !row.matchedProduct.unit && row.unit ? row.unit.slice(0, 20) : undefined;
+          if (existing) {
+            existing.addedQuantity += row.quantity;
+            existing.buyingPrice = row.buyingPrice;
             if (!row.sellingPriceAuto) {
-              pending.sellingPrice = row.sellingPrice;
+              existing.sellingPrice = row.sellingPrice;
             }
+            if (candidateUnit && !existing.unit) {
+              existing.unit = candidateUnit;
+            }
+          } else {
+            updatesByProductId.set(row.matchedProduct.id, {
+              product: row.matchedProduct,
+              addedQuantity: row.quantity,
+              buyingPrice: row.buyingPrice,
+              sellingPrice: row.sellingPriceAuto ? undefined : row.sellingPrice,
+              unit: candidateUnit
+            });
+          }
+          if (row.quantity > 0) {
+            restockEntries.push({
+              productId: row.matchedProduct.id,
+              quantity: row.quantity,
+              unitCost: row.buyingPrice
+            });
+          }
+        } else if (createsByKey.has(key)) {
+          const pending = createsByKey.get(key)!;
+          pending.stockQuantity += row.quantity;
+          pending.buyingPrice = row.buyingPrice;
+          if (!row.sellingPriceAuto) {
+            pending.sellingPrice = row.sellingPrice;
           }
         }
       }
 
       const ops: Array<(batch: ReturnType<typeof writeBatch>) => void> = [];
+      const queueOps: OfflineWriteOp[] = [];
+      const createdProductsLocal: Product[] = [];
+      const updatedProductsMap = new Map<string, Partial<Product>>();
+      const createdRestocksLocal: Restock[] = [];
 
       for (const item of createsByKey.values()) {
         const newDocRef = doc(collection(db, 'products'));
-        ops.push((batch) =>
-          batch.set(newDocRef, {
-            userId: ownerId,
-            storeId: targetStoreId,
-            ...item
-          })
-        );
+        const prodPayload = {
+          userId: ownerId,
+          storeId: targetStoreId,
+          ...item
+        };
+        ops.push((batch) => batch.set(newDocRef, prodPayload));
+        queueOps.push({ op: 'set', collection: 'products', id: newDocRef.id, data: prodPayload });
+        createdProductsLocal.push({ ...prodPayload, id: newDocRef.id } as Product);
       }
 
       for (const entry of updatesByProductId.values()) {
@@ -2654,35 +3215,60 @@ export default function App() {
         if (entry.sellingPrice !== undefined) {
           updatePayload.sellingPrice = entry.sellingPrice;
         }
+        if (entry.unit) {
+          updatePayload.unit = entry.unit;
+        }
         ops.push((batch) => batch.update(prodRef, updatePayload));
+        queueOps.push({ op: 'update', collection: 'products', id: entry.product.id, data: updatePayload });
+        updatedProductsMap.set(entry.product.id, updatePayload);
       }
 
       for (const entry of restockEntries) {
         const restockRef = doc(collection(db, 'restocks'));
-        ops.push((batch) =>
-          batch.set(restockRef, {
-            userId: ownerId,
-            storeId: targetStoreId,
-            date: todayStr,
-            productId: entry.productId,
-            quantity: entry.quantity,
-            unitCost: entry.unitCost
-          })
-        );
+        const restockPayload = {
+          userId: ownerId,
+          storeId: targetStoreId,
+          date: todayStr,
+          productId: entry.productId,
+          quantity: entry.quantity,
+          unitCost: entry.unitCost
+        };
+        ops.push((batch) => batch.set(restockRef, restockPayload));
+        queueOps.push({ op: 'set', collection: 'restocks', id: restockRef.id, data: restockPayload });
+        createdRestocksLocal.push({ ...restockPayload, id: restockRef.id } as Restock);
       }
 
       if (ops.length === 0) {
         throw new Error("No valid stock changes to import.");
       }
 
-      for (let i = 0; i < ops.length; i += 400) {
-        const chunk = ops.slice(i, i + 400);
-        const batch = writeBatch(db);
-        chunk.forEach((op) => op(batch));
-        await withTimeout(batch.commit(), 15000, "CSV import timed out. Please try again.");
-      }
+      const result = await commitOfflineFirst({
+        label: `CSV Import (${createsByKey.size} new, ${updatesByProductId.size} restocked)`,
+        ops: queueOps,
+        commitPromise: async () => {
+          for (let i = 0; i < ops.length; i += 400) {
+            const chunk = ops.slice(i, i + 400);
+            const batch = writeBatch(db);
+            chunk.forEach((op) => op(batch));
+            await batch.commit();
+          }
+        },
+        onImmediateLocalUpdate: () => {
+          setProducts(prev => [
+            ...prev.map(p => updatedProductsMap.has(p.id) ? { ...p, ...updatedProductsMap.get(p.id) } : p),
+            ...createdProductsLocal
+          ]);
+          if (createdRestocksLocal.length > 0) {
+            setRestocks(prev => [...prev, ...createdRestocksLocal]);
+          }
+        }
+      });
 
-      setGlobalSuccess(`Imported ${createsByKey.size} new and restocked ${updatesByProductId.size} existing items.`);
+      setGlobalSuccess(
+        result.queuedOffline
+          ? `Imported ${createsByKey.size} new and restocked ${updatesByProductId.size} items offline — auto-syncs when online.`
+          : `Imported ${createsByKey.size} new and restocked ${updatesByProductId.size} existing items.`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to import CSV stock";
       setGlobalError(msg);
@@ -2726,7 +3312,7 @@ export default function App() {
       const storeId = selectedStoreId === 'ALL' ? (product.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
       
-      const ownerId = product.userId || accountOwnerId || user?.uid;
+      const ownerId = product.userId || accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       if (!ownerId) throw new Error("User identity not verified.");
 
       const batch = writeBatch(db);
@@ -2767,18 +3353,31 @@ export default function App() {
         stockQuantity: newStock
       });
 
-      await withTimeout(batch.commit(), 8000, "Recording sale timed out. Please try again.");
+      const result = await commitOfflineFirst({
+        label: `Sale: ${qtyVal} × ${product.name}`,
+        ops: [
+          { op: 'set', collection: 'sales', id: newSaleDocRef.id, data: saleData },
+          { op: 'update', collection: 'products', id: product.id, data: { stockQuantity: newStock } }
+        ],
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setSales(prev => [...prev.filter(s => s.id !== newSaleDocRef.id), { ...saleData, id: newSaleDocRef.id } as Sale]);
+          setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
+          setHistoryDate(recordedDate);
+          if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
+        }
+      });
 
-      setSales(prev => [...prev.filter(s => s.id !== newSaleDocRef.id), { ...saleData, id: newSaleDocRef.id } as Sale]);
-      setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
-      setHistoryDate(recordedDate);
-      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
       setSaleForm(getDefaultSaleForm());
       safeStorage.remove('rowina_draft_sale');
       safeStorage.set('rowina_open_create_modal', '');
       setModalSearch('');
       setIsSaleModalOpen(false);
-      setGlobalSuccess(`Sale recorded: ${qtyVal} × ${product.name}.`);
+      setGlobalSuccess(
+        result.queuedOffline
+          ? `Sale recorded offline (${qtyVal} × ${product.name}) — auto-syncs when online.`
+          : `Sale recorded: ${qtyVal} × ${product.name}.`
+      );
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to add sale";
       setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording sale. Check your store access or sign in again." : rawMsg);
@@ -2812,7 +3411,7 @@ export default function App() {
       const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
-      const ownerId = accountOwnerId || user?.uid;
+      const ownerId = accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       if (!ownerId) throw new Error("User identity not verified.");
 
       const colRef = collection(db, 'expenses');
@@ -2826,16 +3425,26 @@ export default function App() {
         category: (expenseForm.category || 'Other') as ExpenseCategory,
         amount: amountVal
       };
-      await withTimeout(setDoc(newDocRef, expenseData), 8000, "Recording expense timed out. Please try again.");
-      
-      setExpenses(prev => [...prev.filter(e => e.id !== newDocRef.id), { ...expenseData, id: newDocRef.id } as Expense]);
-      setHistoryDate(recordedDate);
-      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
+      const result = await commitOfflineFirst({
+        label: `Expense: ${trimmedDesc}`,
+        ops: [{ op: 'set', collection: 'expenses', id: newDocRef.id, data: expenseData }],
+        commitPromise: () => setDoc(newDocRef, expenseData),
+        onImmediateLocalUpdate: () => {
+          setExpenses(prev => [...prev.filter(e => e.id !== newDocRef.id), { ...expenseData, id: newDocRef.id } as Expense]);
+          setHistoryDate(recordedDate);
+          if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
+        }
+      });
+
       setExpenseForm(getDefaultExpenseForm());
       safeStorage.remove('rowina_draft_expense');
       safeStorage.set('rowina_open_create_modal', '');
       setIsExpenseModalOpen(false);
-      setGlobalSuccess(`Expense "${trimmedDesc}" recorded.`);
+      setGlobalSuccess(
+        result.queuedOffline
+          ? `Expense "${trimmedDesc}" saved offline — auto-syncs when online.`
+          : `Expense "${trimmedDesc}" recorded.`
+      );
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to add expense";
       setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording expense. Check your store access or sign in again." : rawMsg);
@@ -2873,7 +3482,7 @@ export default function App() {
       const storeId = selectedStoreId === 'ALL' ? (product.storeId || stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
-      const ownerId = product.userId || accountOwnerId || user?.uid;
+      const ownerId = product.userId || accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       if (!ownerId) throw new Error("User identity not verified.");
 
       const batch = writeBatch(db);
@@ -2896,18 +3505,31 @@ export default function App() {
         stockQuantity: newStock 
       });
 
-      await withTimeout(batch.commit(), 8000, "Recording restock timed out. Please try again.");
+      const result = await commitOfflineFirst({
+        label: `Restock: ${qtyVal} × ${product.name}`,
+        ops: [
+          { op: 'set', collection: 'restocks', id: newDocRef.id, data: restockData },
+          { op: 'update', collection: 'products', id: product.id, data: { stockQuantity: newStock } }
+        ],
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setRestocks(prev => [...prev.filter(r => r.id !== newDocRef.id), { ...restockData, id: newDocRef.id } as Restock]);
+          setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
+          setHistoryDate(recordedDate);
+          if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
+        }
+      });
 
-      setRestocks(prev => [...prev.filter(r => r.id !== newDocRef.id), { ...restockData, id: newDocRef.id } as Restock]);
-      setProducts(prev => prev.map(p => p.id === product.id ? { ...p, stockQuantity: newStock } : p));
-      setHistoryDate(recordedDate);
-      if (historyFilter === 'DOCUMENTS') setHistoryFilter('ALL');
       setRestockForm(getDefaultRestockForm());
       safeStorage.remove('rowina_draft_restock');
       safeStorage.set('rowina_open_create_modal', '');
       setModalSearch('');
       setIsRestockModalOpen(false);
-      setGlobalSuccess(`Restocked ${qtyVal} × ${product.name}.`);
+      setGlobalSuccess(
+        result.queuedOffline
+          ? `Restocked ${qtyVal} × ${product.name} offline — auto-syncs when online.`
+          : `Restocked ${qtyVal} × ${product.name}.`
+      );
     } catch (err) {
       const rawMsg = err instanceof Error ? err.message : "Failed to add restock";
       setGlobalError(rawMsg.toLowerCase().includes('permission') ? "Permission denied recording restock. Check your store access or sign in again." : rawMsg);
@@ -2939,19 +3561,28 @@ export default function App() {
 
       const colRef = collection(db, 'alertRules');
       const newDocRef = doc(colRef);
-      await withTimeout(setDoc(newDocRef, { 
+      const alertPayload = { 
         ...alertForm, 
         name: trimmedName,
-        userId: userProfile?.ownerId || user?.uid,
+        userId: accountOwnerId || user?.uid || (isGuestMode ? 'guest' : ''),
         storeId,
         threshold: thresholdVal,
         createdAt: new Date().toISOString()
-      }), 8000, "Recording alert rule timed out. Please try again.");
+      };
+      const result = await commitOfflineFirst({
+        label: `Alert rule: ${trimmedName}`,
+        ops: [{ op: 'set', collection: 'alertRules', id: newDocRef.id, data: alertPayload }],
+        commitPromise: () => setDoc(newDocRef, alertPayload),
+        onImmediateLocalUpdate: () => {
+          setAlerts(prev => [...prev.filter(a => a.id !== newDocRef.id), { ...alertPayload, id: newDocRef.id } as AlertRule]);
+        }
+      });
 
       setAlertForm(getDefaultAlertForm());
       safeStorage.remove('rowina_draft_alert');
       safeStorage.set('rowina_open_create_modal', '');
       setIsAlertModalOpen(false);
+      setGlobalSuccess(result.queuedOffline ? `Alert rule saved offline — auto-syncs when online.` : `Alert rule "${trimmedName}" saved.`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to add alert";
       setGlobalError(msg);
@@ -2988,16 +3619,34 @@ export default function App() {
 
       if (editingClient) {
         const docRef = doc(db, 'clients', editingClient.id);
-        await withTimeout(updateDoc(docRef, payload), 8000, "Saving client timed out. Please try again.");
-        setEditingClient(null);
+        const updatedId = editingClient.id;
+        const result = await commitOfflineFirst({
+          label: `Update client: ${trimmedName}`,
+          ops: [{ op: 'update', collection: 'clients', id: updatedId, data: payload }],
+          commitPromise: () => updateDoc(docRef, payload),
+          onImmediateLocalUpdate: () => {
+            setClients(prev => prev.map(c => c.id === updatedId ? { ...c, ...payload } as Client : c));
+            setEditingClient(null);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Client "${trimmedName}" updated offline — auto-syncs when online.` : `Client "${trimmedName}" updated.`);
       } else {
         const colRef = collection(db, 'clients');
         const newDocRef = doc(colRef);
-        await withTimeout(setDoc(newDocRef, {
+        const newClientData = {
           ...payload,
-          userId: userProfile?.ownerId || user?.uid,
+          userId: accountOwnerId || user?.uid || (isGuestMode ? 'guest' : ''),
           createdAt: format(new Date(), 'yyyy-MM-dd')
-        }), 8000, "Creating client timed out. Please try again.");
+        };
+        const result = await commitOfflineFirst({
+          label: `Add client: ${trimmedName}`,
+          ops: [{ op: 'set', collection: 'clients', id: newDocRef.id, data: newClientData }],
+          commitPromise: () => setDoc(newDocRef, newClientData),
+          onImmediateLocalUpdate: () => {
+            setClients(prev => [...prev.filter(c => c.id !== newDocRef.id), { ...newClientData, id: newDocRef.id } as Client]);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Client "${trimmedName}" added offline — auto-syncs when online.` : `Client "${trimmedName}" added.`);
       }
       if (!editingClient) {
         setClientForm(getDefaultClientForm());
@@ -3026,13 +3675,23 @@ export default function App() {
         try {
           const batch = writeBatch(db);
           batch.delete(doc(db, 'clients', clientId));
-          
-          // Delete related transactions
-          clientTransactions.filter(t => t.clientId === clientId).forEach(t => {
+          const relatedTx = clientTransactions.filter(t => t.clientId === clientId);
+          relatedTx.forEach(t => {
             batch.delete(doc(db, 'clientTransactions', t.id));
           });
 
-          await batch.commit();
+          await commitOfflineFirst({
+            label: `Delete client`,
+            ops: [
+              { op: 'delete', collection: 'clients', id: clientId },
+              ...relatedTx.map(t => ({ op: 'delete' as const, collection: 'clientTransactions', id: t.id }))
+            ],
+            commitPromise: () => batch.commit(),
+            onImmediateLocalUpdate: () => {
+              setClients(prev => prev.filter(c => c.id !== clientId));
+              setClientTransactions(prev => prev.filter(t => t.clientId !== clientId));
+            }
+          });
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Failed to delete client";
@@ -3088,7 +3747,7 @@ export default function App() {
         date: normalizeDateKey(clientTransactionForm.date) || format(new Date(), 'yyyy-MM-dd'),
         type: clientTransactionForm.type || 'CREDIT',
         description: trimmedDesc,
-        userId: userProfile?.ownerId || user?.uid,
+        userId: accountOwnerId || user?.uid || (isGuestMode ? 'guest' : ''),
         storeId,
         amount: amountVal,
         clientId: selectedClient.id
@@ -3106,27 +3765,60 @@ export default function App() {
       
       // Update client debt
       const debtChange = clientTransactionForm.type === 'CREDIT' ? amountVal : -amountVal;
+      const newDebt = (Number(selectedClient.totalDebt) || 0) + debtChange;
       const clientDocRef = doc(db, 'clients', selectedClient.id);
       batch.update(clientDocRef, { 
-        totalDebt: selectedClient.totalDebt + debtChange 
+        totalDebt: newDebt 
       });
+
+      const queueOps: OfflineWriteOp[] = [
+        { op: 'set', collection: 'clientTransactions', id: newDocRef.id, data: transactionData },
+        { op: 'update', collection: 'clients', id: selectedClient.id, data: { totalDebt: newDebt } }
+      ];
+
+      let updatedProductId: string | null = null;
+      let updatedProductStock: number | null = null;
 
       // Update product stock if linked
       if (clientTransactionForm.type === 'CREDIT' && clientTransactionForm.productId && qtyVal) {
         const product = products.find(p => p.id === clientTransactionForm.productId);
         if (product) {
+          updatedProductId = product.id;
+          updatedProductStock = (Number(product.stockQuantity) || 0) - qtyVal;
           const productDocRef = doc(db, 'products', product.id);
           batch.update(productDocRef, { 
-            stockQuantity: product.stockQuantity - qtyVal 
+            stockQuantity: updatedProductStock 
           });
+          queueOps.push({ op: 'update', collection: 'products', id: product.id, data: { stockQuantity: updatedProductStock } });
         }
       }
-      
-      await withTimeout(batch.commit(), 8000, "Recording transaction timed out. Please try again.");
-      
+
+      const clientIdSnapshot = selectedClient.id;
+      const result = await commitOfflineFirst({
+        label: `Client ledger: ${selectedClient.name}`,
+        ops: queueOps,
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setClientTransactions(prev => [
+            ...prev.filter(t => t.id !== newDocRef.id),
+            { ...transactionData, id: newDocRef.id } as ClientTransaction
+          ]);
+          setClients(prev => prev.map(c => c.id === clientIdSnapshot ? { ...c, totalDebt: newDebt } : c));
+          setSelectedClient(prev => prev && prev.id === clientIdSnapshot ? { ...prev, totalDebt: newDebt } : prev);
+          if (updatedProductId && updatedProductStock !== null) {
+            setProducts(prev => prev.map(p => p.id === updatedProductId ? { ...p, stockQuantity: updatedProductStock! } : p));
+          }
+        }
+      });
+
       setClientTransactionForm(getDefaultClientTransactionForm());
       safeStorage.remove('rowina_draft_client_tx');
       setIsClientTransactionModalOpen(false);
+      setGlobalSuccess(
+        result.queuedOffline
+          ? `Ledger entry saved offline — auto-syncs when online.`
+          : `Client ledger entry recorded.`
+      );
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to record transaction";
       setGlobalError(msg);
@@ -3161,19 +3853,27 @@ export default function App() {
 
       const colRef = collection(db, 'quotations');
       const newDocRef = doc(colRef);
-      
-      await withTimeout(setDoc(newDocRef, {
+      const quotePayload = {
         ...quotationForm,
         date: normalizeDateKey(quotationForm.date) || format(new Date(), 'yyyy-MM-dd'),
         clientName: trimmedClientName,
-        userId: userProfile?.ownerId || user?.uid,
+        userId: accountOwnerId || user?.uid || (isGuestMode ? 'guest' : ''),
         storeId,
-      }), 8000, "Saving quotation timed out. Please try again.");
+      };
+      const result = await commitOfflineFirst({
+        label: `Quotation: ${trimmedClientName}`,
+        ops: [{ op: 'set', collection: 'quotations', id: newDocRef.id, data: quotePayload }],
+        commitPromise: () => setDoc(newDocRef, quotePayload),
+        onImmediateLocalUpdate: () => {
+          setQuotations(prev => [...prev.filter(q => q.id !== newDocRef.id), { ...quotePayload, id: newDocRef.id } as Quotation]);
+        }
+      });
 
       setQuotationForm({ ...getDefaultQuotationForm(), clientId: '' });
       safeStorage.remove('rowina_draft_quotation');
       safeStorage.set('rowina_open_create_modal', '');
       setIsQuotationModalOpen(false);
+      setGlobalSuccess(result.queuedOffline ? `Quotation saved offline — auto-syncs when online.` : `Quotation created.`);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : "Failed to save quotation");
       handleFirestoreError(err, OperationType.CREATE, 'quotations');
@@ -3214,16 +3914,18 @@ export default function App() {
       const storeId = selectedStoreId === 'ALL' ? (stores[0]?.id || '') : selectedStoreId;
       if (!storeId) throw new Error("Please select or create a store first.");
 
-      const userId = userProfile?.ownerId || user?.uid;
+      const userId = accountOwnerId || user?.uid || (isGuestMode ? 'guest' : '');
       const batch = writeBatch(db);
       
       let finalClientId = invoiceForm.clientId;
+      const queueOps: OfflineWriteOp[] = [];
+      let createdNewClient: Client | null = null;
 
       // 1. Check if client exists, if not create one
       if (!finalClientId) {
         const clientRef = doc(collection(db, 'clients'));
         finalClientId = clientRef.id;
-        batch.set(clientRef, {
+        const newClientPayload = {
           name: trimmedClientName,
           email: '',
           phone: 'N/A', 
@@ -3232,7 +3934,10 @@ export default function App() {
           userId,
           storeId,
           createdAt: format(new Date(), 'yyyy-MM-dd') 
-        });
+        };
+        batch.set(clientRef, newClientPayload);
+        queueOps.push({ op: 'set', collection: 'clients', id: finalClientId, data: newClientPayload });
+        createdNewClient = { ...newClientPayload, id: finalClientId } as Client;
       }
 
       const colRef = collection(db, 'invoices');
@@ -3249,32 +3954,57 @@ export default function App() {
       };
       
       batch.set(newDocRef, invoiceData);
+      queueOps.push({ op: 'set', collection: 'invoices', id: newDocRef.id, data: invoiceData });
 
       // 2. Add to client ledger and update debt
       const balance = totalVal - paidVal;
-      if (balance > 0) {
+      let createdTx: ClientTransaction | null = null;
+      let updatedDebt: number | null = null;
+      if (balance > 0 && finalClientId) {
+        const existingClient = clients.find(c => c.id === finalClientId);
+        updatedDebt = (Number(existingClient?.totalDebt) || 0) + balance;
         batch.update(doc(db, 'clients', finalClientId), {
-          totalDebt: increment(balance)
+          totalDebt: updatedDebt
         });
+        queueOps.push({ op: 'update', collection: 'clients', id: finalClientId, data: { totalDebt: updatedDebt } });
         
         const transRef = doc(collection(db, 'clientTransactions'));
-        batch.set(transRef, {
+        const txPayload = {
           date: format(new Date(), 'yyyy-MM-dd'),
-          type: 'CREDIT',
+          type: 'CREDIT' as const,
           amount: balance,
           description: `Invoice generated: #${newDocRef.id.slice(0, 5)}`,
           clientId: finalClientId,
           userId,
           storeId
-        });
+        };
+        batch.set(transRef, txPayload);
+        queueOps.push({ op: 'set', collection: 'clientTransactions', id: transRef.id, data: txPayload });
+        createdTx = { ...txPayload, id: transRef.id } as ClientTransaction;
       }
 
-      await withTimeout(batch.commit(), 8000, "Saving invoice timed out. Please try again.");
+      const result = await commitOfflineFirst({
+        label: `Invoice: ${trimmedClientName}`,
+        ops: queueOps,
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setInvoices(prev => [...prev.filter(i => i.id !== newDocRef.id), { ...invoiceData, id: newDocRef.id } as Invoice]);
+          if (createdNewClient) {
+            setClients(prev => [...prev.filter(c => c.id !== createdNewClient!.id), { ...createdNewClient!, totalDebt: updatedDebt ?? 0 }]);
+          } else if (updatedDebt !== null && finalClientId) {
+            setClients(prev => prev.map(c => c.id === finalClientId ? { ...c, totalDebt: updatedDebt! } : c));
+          }
+          if (createdTx) {
+            setClientTransactions(prev => [...prev.filter(t => t.id !== createdTx!.id), createdTx!]);
+          }
+        }
+      });
 
       setInvoiceForm({ ...getDefaultInvoiceForm(), clientId: '' });
       safeStorage.remove('rowina_draft_invoice');
       safeStorage.set('rowina_open_create_modal', '');
       setIsInvoiceModalOpen(false);
+      setGlobalSuccess(result.queuedOffline ? `Invoice saved offline — auto-syncs when online.` : `Invoice created.`);
     } catch (err) {
       setGlobalError(err instanceof Error ? err.message : "Failed to save invoice");
       handleFirestoreError(err, OperationType.CREATE, 'invoices');
@@ -3294,12 +4024,14 @@ export default function App() {
       const storeId = quotation.storeId;
       
       let finalClientId = quotation.clientId;
+      const queueOps: OfflineWriteOp[] = [];
+      let createdNewClient: Client | null = null;
 
       // 1. Create client if it doesn't exist
       if (!finalClientId) {
         const clientRef = doc(collection(db, 'clients'));
         finalClientId = clientRef.id;
-        batch.set(clientRef, {
+        const newClientPayload = {
           name: quotation.clientName,
           email: '',
           phone: 'N/A', // Required by rules
@@ -3308,7 +4040,10 @@ export default function App() {
           userId,
           storeId,
           createdAt: format(new Date(), 'yyyy-MM-dd') // Required by rules
-        });
+        };
+        batch.set(clientRef, newClientPayload);
+        queueOps.push({ op: 'set', collection: 'clients', id: finalClientId, data: newClientPayload });
+        createdNewClient = { ...newClientPayload, id: finalClientId } as Client;
       }
 
       const invoiceData = {
@@ -3318,33 +4053,54 @@ export default function App() {
         items: quotation.items,
         totalAmount: quotation.totalAmount,
         paidAmount: 0,
-        status: 'Pending',
+        status: 'Pending' as const,
         userId,
         storeId
       };
       
       batch.set(newDocRef, invoiceData);
+      queueOps.push({ op: 'set', collection: 'invoices', id: newDocRef.id, data: invoiceData });
       
       // 2. Update quotation status
       batch.update(doc(db, 'quotations', quotation.id), { status: 'Accepted' });
+      queueOps.push({ op: 'update', collection: 'quotations', id: quotation.id, data: { status: 'Accepted' } });
       
       // 3. Update client debt and ledger
+      const existingClient = clients.find(c => c.id === finalClientId);
+      const updatedDebt = (Number(existingClient?.totalDebt) || 0) + quotation.totalAmount;
       batch.update(doc(db, 'clients', finalClientId), {
-        totalDebt: increment(quotation.totalAmount)
+        totalDebt: updatedDebt
       });
+      queueOps.push({ op: 'update', collection: 'clients', id: finalClientId, data: { totalDebt: updatedDebt } });
       
       const transRef = doc(collection(db, 'clientTransactions'));
-      batch.set(transRef, {
+      const txPayload = {
         date: format(new Date(), 'yyyy-MM-dd'),
-        type: 'CREDIT',
+        type: 'CREDIT' as const,
         amount: quotation.totalAmount,
         description: `Invoice generated from Quotation #${quotation.id.slice(0, 5)}`,
         clientId: finalClientId,
         userId,
         storeId
-      });
+      };
+      batch.set(transRef, txPayload);
+      queueOps.push({ op: 'set', collection: 'clientTransactions', id: transRef.id, data: txPayload });
       
-      await batch.commit();
+      await commitOfflineFirst({
+        label: `Convert quotation to invoice`,
+        ops: queueOps,
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setInvoices(prev => [...prev.filter(i => i.id !== newDocRef.id), { ...invoiceData, id: newDocRef.id } as Invoice]);
+          setQuotations(prev => prev.map(q => q.id === quotation.id ? { ...q, status: 'Accepted' } : q));
+          if (createdNewClient) {
+            setClients(prev => [...prev.filter(c => c.id !== createdNewClient!.id), { ...createdNewClient!, totalDebt: updatedDebt }]);
+          } else {
+            setClients(prev => prev.map(c => c.id === finalClientId ? { ...c, totalDebt: updatedDebt } : c));
+          }
+          setClientTransactions(prev => [...prev.filter(t => t.id !== transRef.id), { ...txPayload, id: transRef.id } as ClientTransaction]);
+        }
+      });
       setDocumentSubTab('INVOICES');
     } catch (err) {
       handleFirestoreError(err, OperationType.CREATE, 'invoices');
@@ -3358,42 +4114,54 @@ export default function App() {
     setIsSubmitting(true);
     try {
       const batch = writeBatch(db);
+      const queueOps: OfflineWriteOp[] = [];
       
       // 1. Update Invoice Status
       batch.update(doc(db, 'invoices', invoice.id), { 
         status: 'Paid',
         paidAmount: invoice.totalAmount
       });
+      queueOps.push({ op: 'update', collection: 'invoices', id: invoice.id, data: { status: 'Paid', paidAmount: invoice.totalAmount } });
       
       // 2. Reduce Client Debt if linked
+      let updatedClientDebt: number | null = null;
+      let createdPaymentTx: ClientTransaction | null = null;
       if (invoice.clientId) {
         const client = clients.find(c => c.id === invoice.clientId);
         if (client) {
+          updatedClientDebt = Math.max(0, (client.totalDebt || 0) - invoice.totalAmount);
           batch.update(doc(db, 'clients', client.id), {
-            totalDebt: Math.max(0, (client.totalDebt || 0) - invoice.totalAmount)
+            totalDebt: updatedClientDebt
           });
+          queueOps.push({ op: 'update', collection: 'clients', id: client.id, data: { totalDebt: updatedClientDebt } });
           
           // Add payment transaction
           const transRef = doc(collection(db, 'clientTransactions'));
-          batch.set(transRef, {
+          const txPayload = {
             date: format(new Date(), 'yyyy-MM-dd'),
-            type: 'PAYMENT',
+            type: 'PAYMENT' as const,
             amount: invoice.totalAmount,
             description: `Payment for Invoice #${invoice.id.slice(0, 5)}`,
             clientId: client.id,
             userId: invoice.userId,
             storeId: invoice.storeId
-          });
+          };
+          batch.set(transRef, txPayload);
+          queueOps.push({ op: 'set', collection: 'clientTransactions', id: transRef.id, data: txPayload });
+          createdPaymentTx = { ...txPayload, id: transRef.id } as ClientTransaction;
         }
       }
       
       // 3. Create Sale records and update Stock for each item
+      const createdSales: Sale[] = [];
+      const updatedStockMap = new Map<string, number>();
+      const todayStr = format(new Date(), 'yyyy-MM-dd');
       for (const item of invoice.items) {
         const product = products.find(p => p.id === item.productId);
         if (product) {
           const saleRef = doc(collection(db, 'sales'));
-          batch.set(saleRef, {
-            date: format(new Date(), 'yyyy-MM-dd'),
+          const salePayload: Omit<Sale, 'id'> = {
+            date: todayStr,
             productId: item.productId,
             quantity: item.quantity,
             sellingPrice: item.price,
@@ -3401,16 +4169,44 @@ export default function App() {
             discount: 0,
             paymentMethod: 'Cash',
             userId: invoice.userId,
-            storeId: invoice.storeId
-          });
+            storeId: invoice.storeId,
+            customerId: generateCustomerCode(),
+            receiptNumber: generateReceiptCode(todayStr),
+            ...(invoice.clientName ? { customerName: invoice.clientName } : {})
+          };
+          batch.set(saleRef, salePayload);
+          queueOps.push({ op: 'set', collection: 'sales', id: saleRef.id, data: salePayload });
+          createdSales.push({ ...salePayload, id: saleRef.id } as Sale);
           
+          const nextStock = product.stockQuantity - item.quantity;
           batch.update(doc(db, 'products', product.id), {
-            stockQuantity: product.stockQuantity - item.quantity
+            stockQuantity: nextStock
           });
+          queueOps.push({ op: 'update', collection: 'products', id: product.id, data: { stockQuantity: nextStock } });
+          updatedStockMap.set(product.id, nextStock);
         }
       }
       
-      await batch.commit();
+      await commitOfflineFirst({
+        label: `Pay invoice #${invoice.id.slice(0, 5)}`,
+        ops: queueOps,
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setInvoices(prev => prev.map(inv => inv.id === invoice.id ? { ...inv, status: 'Paid', paidAmount: invoice.totalAmount } : inv));
+          if (invoice.clientId && updatedClientDebt !== null) {
+            setClients(prev => prev.map(c => c.id === invoice.clientId ? { ...c, totalDebt: updatedClientDebt! } : c));
+          }
+          if (createdPaymentTx) {
+            setClientTransactions(prev => [...prev.filter(t => t.id !== createdPaymentTx!.id), createdPaymentTx!]);
+          }
+          if (createdSales.length > 0) {
+            setSales(prev => [...prev, ...createdSales]);
+          }
+          if (updatedStockMap.size > 0) {
+            setProducts(prev => prev.map(p => updatedStockMap.has(p.id) ? { ...p, stockQuantity: updatedStockMap.get(p.id)! } : p));
+          }
+        }
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, `invoices/${invoice.id}`);
     } finally {
@@ -3422,6 +4218,10 @@ export default function App() {
     if (isSubmitting) return;
     if (!user?.uid) {
       setGlobalError("Please sign in to manage staff.");
+      return;
+    }
+    if (userRole !== 'executive') {
+      setGlobalError("Only executives can authorize or manage staff.");
       return;
     }
 
@@ -3439,7 +4239,8 @@ export default function App() {
       const trimmedDisplayName = (staffForm.displayName || '').trim();
       const trimmedEmail = (staffForm.email || '').trim().toLowerCase();
       const trimmedTempPassword = (staffForm.tempPassword || '').trim();
-      
+      const selectedRole: UserRole = staffForm.role === 'executive' ? 'executive' : 'employee';
+
       if (!trimmedDisplayName) {
         throw new Error("Display name is required.");
       }
@@ -3459,76 +4260,133 @@ export default function App() {
       if (trimmedEmail === (user.email || '').toLowerCase() && !editingStaff) {
         throw new Error("You are already the account executive.");
       }
-      if (trimmedTempPassword && trimmedTempPassword.length < 6) {
-        throw new Error("Staff password must be at least 6 characters.");
-      }
-
-      const validRoles: UserRole[] = ['executive', 'employee'];
-      if (!validRoles.includes(staffForm.role)) {
-        throw new Error("Invalid staff role selected.");
+      if (trimmedTempPassword && (trimmedTempPassword.length < 6 || trimmedTempPassword.length > 128)) {
+        throw new Error("Staff password must be 6 to 128 characters.");
       }
 
       if (!editingStaff && staff.some(s => (s.email || '').toLowerCase() === trimmedEmail)) {
         throw new Error("This email is already in your staff list. Edit their existing profile instead.");
       }
 
+      const validStoreIds = new Set(stores.map(s => s.id));
       const cleanStoreIds = Array.isArray(staffForm.assignedStoreIds)
-        ? staffForm.assignedStoreIds.filter(Boolean)
+        ? staffForm.assignedStoreIds.filter(id => Boolean(id) && (validStoreIds.size === 0 || validStoreIds.has(id)))
         : [];
 
-      const idToken = await user.getIdToken();
-      const inviteResp = await fetch('/api/staff/invite', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${idToken}`
-        },
-        body: JSON.stringify({
-          email: trimmedEmail,
-          displayName: trimmedDisplayName,
-          role: staffForm.role,
-          assignedStoreIds: cleanStoreIds,
-          tempPassword: trimmedTempPassword
-        })
-      });
-      const inviteJson = await inviteResp.json().catch(() => ({}));
-      if (!inviteResp.ok) {
-        throw new Error(inviteJson?.error || "Failed to register staff invite on server.");
+      const onlineNow = typeof navigator === 'undefined' || navigator.onLine;
+      if (!onlineNow && trimmedTempPassword) {
+        throw new Error("You are offline. Connect to the internet to assign a staff password, or leave the password blank to save staff offline.");
+      }
+
+      const ownerUid = userProfile?.ownerId || user.uid;
+      const canViewFinancialBreakdown = selectedRole === 'executive' ? true : staffForm.canViewFinancialBreakdown !== false;
+      const canUploadLogo = selectedRole === 'executive';
+
+      if (onlineNow) {
+        // Ensure executive profile document exists in Firestore before server-side role verification
+        const execEmail = (userProfile?.email || user.email || '').trim().toLowerCase();
+        if (execEmail && emailRegex.test(execEmail)) {
+          try {
+            await withTimeout(
+              setDoc(
+                doc(db, 'users', user.uid),
+                {
+                  email: execEmail,
+                  role: 'executive',
+                  ownerId: ownerUid,
+                  displayName: userProfile?.displayName || user.displayName || ''
+                },
+                { merge: true }
+              ),
+              4000,
+              '__EXEC_SYNC_SLOW__'
+            );
+          } catch (syncErr) {
+            console.warn("Executive profile pre-sync check skipped:", syncErr);
+          }
+        }
+
+        const idToken = await user.getIdToken();
+        const inviteResp = await fetch('/api/staff/invite', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${idToken}`
+          },
+          body: JSON.stringify({
+            email: trimmedEmail,
+            displayName: trimmedDisplayName,
+            role: selectedRole,
+            assignedStoreIds: cleanStoreIds,
+            canViewFinancialBreakdown,
+            canUploadLogo,
+            tempPassword: trimmedTempPassword
+          })
+        });
+        const inviteJson = await inviteResp.json().catch(() => ({}));
+        if (!inviteResp.ok) {
+          throw new Error(inviteJson?.error || "Failed to register staff invite on server.");
+        }
       }
 
       const payload: Record<string, any> = {
         displayName: trimmedDisplayName,
         email: trimmedEmail,
-        role: staffForm.role,
-        assignedStoreIds: cleanStoreIds
+        role: selectedRole,
+        assignedStoreIds: cleanStoreIds,
+        canViewFinancialBreakdown,
+        canUploadLogo
       };
 
       if (editingStaff) {
         const docRef = doc(db, 'users', editingStaff.id);
-        await withTimeout(updateDoc(docRef, { ...payload, tempPassword: deleteField() }), 8000, "Saving staff details timed out. Please try again.");
         const updatedId = editingStaff.id;
-        setStaff(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } as UserProfile : s));
-        setEditingStaff(null);
-        setGlobalSuccess(`Staff profile updated for ${trimmedDisplayName}.`);
+        const updateData = { ...payload, ownerId: editingStaff.ownerId || ownerUid };
+        const result = await commitOfflineFirst({
+          label: `Update staff: ${trimmedDisplayName}`,
+          ops: [{ op: 'update', collection: 'users', id: updatedId, data: updateData }],
+          commitPromise: () => updateDoc(docRef, { ...updateData, tempPassword: deleteField() }),
+          onImmediateLocalUpdate: () => {
+            setStaff(prev => prev.map(s => s.id === updatedId ? { ...s, ...updateData } as UserProfile : s));
+            setEditingStaff(null);
+          }
+        });
+        setGlobalSuccess(
+          result.queuedOffline
+            ? `Staff profile updated offline for ${trimmedDisplayName} — auto-syncs when online.`
+            : `Staff profile updated for ${trimmedDisplayName}.`
+        );
       } else {
         // Use email as ID for pre-authorized staff so they can be found on first login (no plaintext password stored)
         const docRef = doc(db, 'users', trimmedEmail);
-        const ownerUid = userProfile?.ownerId || user.uid;
         const newStaffPayload = {
           ...payload,
           ownerId: ownerUid
         };
-        await withTimeout(setDoc(docRef, newStaffPayload), 8000, "Pre-authorizing staff member timed out. Please try again.");
-        setStaff(prev => [
-          ...prev.filter(s => s.id !== trimmedEmail && (s.email || '').toLowerCase() !== trimmedEmail),
-          { ...newStaffPayload, id: trimmedEmail } as UserProfile
-        ]);
-        setGlobalSuccess(`${trimmedDisplayName} authorized as ${staffForm.role === 'executive' ? 'Executive' : 'Staff'}.`);
+        const result = await commitOfflineFirst({
+          label: `Authorize staff: ${trimmedDisplayName}`,
+          ops: [{ op: 'set', collection: 'users', id: trimmedEmail, data: newStaffPayload }],
+          commitPromise: () => setDoc(docRef, newStaffPayload),
+          onImmediateLocalUpdate: () => {
+            setStaff(prev => [
+              ...prev.filter(s => s.id !== trimmedEmail && (s.email || '').toLowerCase() !== trimmedEmail),
+              { ...newStaffPayload, id: trimmedEmail } as UserProfile
+            ]);
+          }
+        });
+        setGlobalSuccess(
+          result.queuedOffline
+            ? `${trimmedDisplayName} added offline — auto-syncs when online.`
+            : trimmedTempPassword
+              ? `${trimmedDisplayName} authorized! They can now sign in with ${trimmedEmail} and their assigned password.`
+              : `${trimmedDisplayName} authorized as ${selectedRole === 'executive' ? 'Executive' : 'Staff'}.`
+        );
       }
       if (!editingStaff) {
         setStaffForm(getDefaultStaffForm());
         safeStorage.remove('rowina_draft_staff');
       }
+      setShowStaffPassword(false);
       safeStorage.set('rowina_open_create_modal', '');
       setIsStaffModalOpen(false);
     } catch (err) {
@@ -3544,7 +4402,7 @@ export default function App() {
   };
 
   const handleAddStore = async () => {
-    if (!user?.uid) {
+    if (!user?.uid && !isGuestMode) {
       setGlobalError("Please sign in to manage stores.");
       return;
     }
@@ -3584,27 +4442,39 @@ export default function App() {
 
       if (editingStore) {
         const docRef = doc(db, 'stores', editingStore.id);
-        await withTimeout(updateDoc(docRef, payload), 8000, "Saving store details timed out. Please try again.");
         const updatedId = editingStore.id;
-        setStores(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } : s));
-        setEditingStore(null);
-        setGlobalSuccess(`Store "${trimmedName}" updated.`);
+        const result = await commitOfflineFirst({
+          label: `Update store: ${trimmedName}`,
+          ops: [{ op: 'update', collection: 'stores', id: updatedId, data: payload }],
+          commitPromise: () => updateDoc(docRef, payload),
+          onImmediateLocalUpdate: () => {
+            setStores(prev => prev.map(s => s.id === updatedId ? { ...s, ...payload } : s));
+            setEditingStore(null);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Store "${trimmedName}" updated offline — auto-syncs when online.` : `Store "${trimmedName}" updated.`);
       } else {
         const colRef = collection(db, 'stores');
         const newDocRef = doc(colRef);
         const createdAt = new Date().toISOString();
-        const ownerUid = userProfile?.ownerId || user.uid;
+        const ownerUid = accountOwnerId || user?.uid || 'guest';
         const newStoreDoc = {
           ...payload,
           userId: ownerUid,
           createdAt
         };
-        await withTimeout(setDoc(newDocRef, newStoreDoc), 8000, "Creating store timed out. Please try again.");
-        setStores(prev => [
-          ...prev.filter(s => s.id !== newDocRef.id),
-          { ...newStoreDoc, id: newDocRef.id }
-        ]);
-        setGlobalSuccess(`Store "${trimmedName}" created.`);
+        const result = await commitOfflineFirst({
+          label: `Create store: ${trimmedName}`,
+          ops: [{ op: 'set', collection: 'stores', id: newDocRef.id, data: newStoreDoc }],
+          commitPromise: () => setDoc(newDocRef, newStoreDoc),
+          onImmediateLocalUpdate: () => {
+            setStores(prev => [
+              ...prev.filter(s => s.id !== newDocRef.id),
+              { ...newStoreDoc, id: newDocRef.id }
+            ]);
+          }
+        });
+        setGlobalSuccess(result.queuedOffline ? `Store "${trimmedName}" created offline — auto-syncs when online.` : `Store "${trimmedName}" created.`);
       }
       if (!editingStore) {
         setStoreForm(getDefaultStoreForm());
@@ -3635,30 +4505,62 @@ export default function App() {
         setGlobalError(null);
         try {
           const batch = writeBatch(db);
-          
-          // Delete store
           batch.delete(doc(db, 'stores', storeId));
-          
-          // Delete associated data
-          products.filter(p => p.storeId === storeId).forEach(p => batch.delete(doc(db, 'products', p.id)));
-          sales.filter(s => s.storeId === storeId).forEach(s => batch.delete(doc(db, 'sales', s.id)));
-          expenses.filter(e => e.storeId === storeId).forEach(e => batch.delete(doc(db, 'expenses', e.id)));
-          restocks.filter(r => r.storeId === storeId).forEach(r => batch.delete(doc(db, 'restocks', r.id)));
-          clients.filter(c => c.storeId === storeId).forEach(c => batch.delete(doc(db, 'clients', c.id)));
-          alerts.filter(a => a.storeId === storeId).forEach(a => batch.delete(doc(db, 'alertRules', a.id)));
-          triggeredAlerts.filter(t => t.storeId === storeId).forEach(t => batch.delete(doc(db, 'triggeredAlerts', t.id)));
+          const delProducts = products.filter(p => p.storeId === storeId);
+          const delSales = sales.filter(s => s.storeId === storeId);
+          const delExpenses = expenses.filter(e => e.storeId === storeId);
+          const delRestocks = restocks.filter(r => r.storeId === storeId);
+          const delClients = clients.filter(c => c.storeId === storeId);
+          const delAlerts = alerts.filter(a => a.storeId === storeId);
+          const delTriggered = triggeredAlerts.filter(t => t.storeId === storeId);
 
-          await batch.commit();
-          setStores(prev => prev.filter(s => s.id !== storeId));
-          
-          // Clean up assignedStoreIds in staff profiles
+          delProducts.forEach(p => batch.delete(doc(db, 'products', p.id)));
+          delSales.forEach(s => batch.delete(doc(db, 'sales', s.id)));
+          delExpenses.forEach(e => batch.delete(doc(db, 'expenses', e.id)));
+          delRestocks.forEach(r => batch.delete(doc(db, 'restocks', r.id)));
+          delClients.forEach(c => batch.delete(doc(db, 'clients', c.id)));
+          delAlerts.forEach(a => batch.delete(doc(db, 'alertRules', a.id)));
+          delTriggered.forEach(t => batch.delete(doc(db, 'triggeredAlerts', t.id)));
+
           const staffToUpdate = staff.filter(s => s.assignedStoreIds?.includes(storeId));
+          const staffOps: OfflineWriteOp[] = [];
           for (const s of staffToUpdate) {
-            const userDocRef = doc(db, 'users', s.id);
-            await updateDoc(userDocRef, {
-              assignedStoreIds: (s.assignedStoreIds || []).filter((id: string) => id !== storeId)
-            });
+            const nextStoreIds = (s.assignedStoreIds || []).filter((id: string) => id !== storeId);
+            batch.update(doc(db, 'users', s.id), { assignedStoreIds: nextStoreIds });
+            staffOps.push({ op: 'update', collection: 'users', id: s.id, data: { assignedStoreIds: nextStoreIds } });
           }
+
+          await commitOfflineFirst({
+            label: `Delete store`,
+            ops: [
+              { op: 'delete', collection: 'stores', id: storeId },
+              ...delProducts.map(p => ({ op: 'delete' as const, collection: 'products', id: p.id })),
+              ...delSales.map(s => ({ op: 'delete' as const, collection: 'sales', id: s.id })),
+              ...delExpenses.map(e => ({ op: 'delete' as const, collection: 'expenses', id: e.id })),
+              ...delRestocks.map(r => ({ op: 'delete' as const, collection: 'restocks', id: r.id })),
+              ...delClients.map(c => ({ op: 'delete' as const, collection: 'clients', id: c.id })),
+              ...delAlerts.map(a => ({ op: 'delete' as const, collection: 'alertRules', id: a.id })),
+              ...delTriggered.map(t => ({ op: 'delete' as const, collection: 'triggeredAlerts', id: t.id })),
+              ...staffOps
+            ],
+            commitPromise: () => batch.commit(),
+            onImmediateLocalUpdate: () => {
+              setStores(prev => prev.filter(s => s.id !== storeId));
+              setProducts(prev => prev.filter(p => p.storeId !== storeId));
+              setSales(prev => prev.filter(s => s.storeId !== storeId));
+              setExpenses(prev => prev.filter(e => e.storeId !== storeId));
+              setRestocks(prev => prev.filter(r => r.storeId !== storeId));
+              setClients(prev => prev.filter(c => c.storeId !== storeId));
+              setAlerts(prev => prev.filter(a => a.storeId !== storeId));
+              setTriggeredAlerts(prev => prev.filter(t => t.storeId !== storeId));
+              if (staffToUpdate.length > 0) {
+                setStaff(prev => prev.map(s => ({
+                  ...s,
+                  assignedStoreIds: (s.assignedStoreIds || []).filter((id: string) => id !== storeId)
+                })));
+              }
+            }
+          });
 
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
           setGlobalSuccess("Store deleted.");
@@ -3685,21 +4587,28 @@ export default function App() {
         setGlobalError(null);
         try {
           const targetStaff = staff.find(s => s.id === staffId);
-          if (targetStaff?.email && user) {
-            const token = await user.getIdToken();
-            await fetch('/api/staff/invite/clear', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`
-              },
-              body: JSON.stringify({ email: targetStaff.email })
-            }).catch(() => {});
+          if (targetStaff?.email && user && (typeof navigator === 'undefined' || navigator.onLine)) {
+            user.getIdToken().then(token =>
+              fetch('/api/staff/invite/clear', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`
+                },
+                body: JSON.stringify({ email: targetStaff.email })
+              }).catch(() => {})
+            ).catch(() => {});
           }
-          await deleteDoc(doc(db, 'users', staffId));
-          setStaff(prev => prev.filter(s => s.id !== staffId));
+          const result = await commitOfflineFirst({
+            label: `Remove staff: ${targetStaff?.displayName || staffId}`,
+            ops: [{ op: 'delete', collection: 'users', id: staffId }],
+            commitPromise: () => deleteDoc(doc(db, 'users', staffId)),
+            onImmediateLocalUpdate: () => {
+              setStaff(prev => prev.filter(s => s.id !== staffId));
+            }
+          });
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
-          setGlobalSuccess("Staff member removed.");
+          setGlobalSuccess(result.queuedOffline ? "Staff removed offline — auto-syncs when online." : "Staff member removed.");
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Failed to remove staff";
           setGlobalError(msg);
@@ -3722,20 +4631,30 @@ export default function App() {
         setIsSubmitting(true);
         setGlobalError(null);
         try {
-          const batch = writeBatch(db);
-          batch.delete(doc(db, 'products', productId));
-          
-          // Delete related sales and restocks
-          sales.filter(s => s.productId === productId).forEach(s => batch.delete(doc(db, 'sales', s.id)));
-          restocks.filter(r => r.productId === productId).forEach(r => batch.delete(doc(db, 'restocks', r.id)));
+          const prodDelBatch = writeBatch(db);
+          prodDelBatch.delete(doc(db, 'products', productId));
+          const relatedSales = sales.filter(s => s.productId === productId);
+          const relatedRestocks = restocks.filter(r => r.productId === productId);
+          relatedSales.forEach(s => prodDelBatch.delete(doc(db, 'sales', s.id)));
+          relatedRestocks.forEach(r => prodDelBatch.delete(doc(db, 'restocks', r.id)));
 
-          await batch.commit();
-          setProducts(prev => prev.filter(p => p.id !== productId));
-          setSales(prev => prev.filter(s => s.productId !== productId));
-          setRestocks(prev => prev.filter(r => r.productId !== productId));
-          if (selectedProductId === productId) {
-            setSelectedProductId('');
-          }
+          await commitOfflineFirst({
+            label: `Delete product`,
+            ops: [
+              { op: 'delete', collection: 'products', id: productId },
+              ...relatedSales.map(s => ({ op: 'delete' as const, collection: 'sales', id: s.id })),
+              ...relatedRestocks.map(r => ({ op: 'delete' as const, collection: 'restocks', id: r.id }))
+            ],
+            commitPromise: () => prodDelBatch.commit(),
+            onImmediateLocalUpdate: () => {
+              setProducts(prev => prev.filter(p => p.id !== productId));
+              setSales(prev => prev.filter(s => s.productId !== productId));
+              setRestocks(prev => prev.filter(r => r.productId !== productId));
+              if (selectedProductId === productId) {
+                setSelectedProductId('');
+              }
+            }
+          });
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
           setGlobalSuccess("Product deleted.");
         } catch (err) {
@@ -3754,11 +4673,19 @@ export default function App() {
     if (isSubmitting) return;
     setIsSubmitting(true);
     try {
+      const unread = triggeredAlerts.filter(a => !a.isRead);
       const batch = writeBatch(db);
-      triggeredAlerts.filter(a => !a.isRead).forEach(a => {
+      unread.forEach(a => {
         batch.update(doc(db, 'triggeredAlerts', a.id), { isRead: true });
       });
-      await batch.commit();
+      await commitOfflineFirst({
+        label: 'Mark alerts read',
+        ops: unread.map(a => ({ op: 'update' as const, collection: 'triggeredAlerts', id: a.id, data: { isRead: true } })),
+        commitPromise: () => batch.commit(),
+        onImmediateLocalUpdate: () => {
+          setTriggeredAlerts(prev => prev.map(a => ({ ...a, isRead: true })));
+        }
+      });
     } catch (err) {
       handleFirestoreError(err, OperationType.UPDATE, 'triggeredAlerts');
     } finally {
@@ -3776,10 +4703,18 @@ export default function App() {
         setIsSubmitting(true);
         try {
           const batch = writeBatch(db);
-          triggeredAlerts.forEach(a => {
+          const toDelete = [...triggeredAlerts];
+          toDelete.forEach(a => {
             batch.delete(doc(db, 'triggeredAlerts', a.id));
           });
-          await batch.commit();
+          await commitOfflineFirst({
+            label: 'Clear incidents',
+            ops: toDelete.map(a => ({ op: 'delete' as const, collection: 'triggeredAlerts', id: a.id })),
+            commitPromise: () => batch.commit(),
+            onImmediateLocalUpdate: () => {
+              setTriggeredAlerts([]);
+            }
+          });
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
         } catch (err) {
           handleFirestoreError(err, OperationType.DELETE, 'triggeredAlerts');
@@ -3795,7 +4730,14 @@ export default function App() {
     setIsSubmitting(true);
     setGlobalError(null);
     try {
-      await deleteDoc(doc(db, 'alertRules', alertId));
+      await commitOfflineFirst({
+        label: 'Delete alert rule',
+        ops: [{ op: 'delete', collection: 'alertRules', id: alertId }],
+        commitPromise: () => deleteDoc(doc(db, 'alertRules', alertId)),
+        onImmediateLocalUpdate: () => {
+          setAlerts(prev => prev.filter(a => a.id !== alertId));
+        }
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to delete alert";
       setGlobalError(msg);
@@ -3810,8 +4752,16 @@ export default function App() {
     setIsSubmitting(true);
     setGlobalError(null);
     try {
+      const nextActive = !alert.isActive;
       const docRef = doc(db, 'alertRules', alert.id);
-      await updateDoc(docRef, { isActive: !alert.isActive });
+      await commitOfflineFirst({
+        label: 'Toggle alert rule',
+        ops: [{ op: 'update', collection: 'alertRules', id: alert.id, data: { isActive: nextActive } }],
+        commitPromise: () => updateDoc(docRef, { isActive: nextActive }),
+        onImmediateLocalUpdate: () => {
+          setAlerts(prev => prev.map(a => a.id === alert.id ? { ...a, isActive: nextActive } : a));
+        }
+      });
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Failed to toggle alert";
       setGlobalError(msg);
@@ -4136,7 +5086,7 @@ export default function App() {
               }
             } catch (createErr: any) {
               if (createErr.code === 'auth/email-already-in-use') {
-                setLoginError("ACCOUNT EXISTS BUT TEMPORARY PASSWORD DID NOT MATCH AUTH SYSTEM.");
+                setLoginError("THIS EMAIL ALREADY HAS AN ACCOUNT PASSWORD. SIGN IN WITH YOUR EXISTING PASSWORD, GOOGLE, OR RESET PASSWORD BELOW.");
                 setShowCredentialHelpActions(true);
                 return;
               }
@@ -4514,8 +5464,12 @@ export default function App() {
       const uid = user?.uid || safeStorage.get('rowina_last_uid', '');
       if (uid) {
         safeStorage.remove(`rowina_backup_cache_${uid}`);
+        safeStorage.remove(`rowina_offline_sync_queue_${uid}`);
       }
       safeStorage.remove('rowina_last_uid');
+      safeStorage.remove('rowina_guest_mode');
+      setIsGuestMode(false);
+      setOfflineSyncQueue([]);
       wasAuthenticatedRef.current = false;
       await signOut(auth);
       setActiveTab('portfolio');
@@ -4543,7 +5497,7 @@ export default function App() {
     );
   }
 
-  if (isAuthReady && !user) {
+  if (isAuthReady && !user && showAuthScreen) {
     return (
       <div className="min-h-screen bg-rowina-black flex items-center justify-center p-6 sm:p-12 overflow-y-auto">
         <div className="max-w-md w-full py-12 pb-20 space-y-12 text-center">
@@ -4764,8 +5718,9 @@ export default function App() {
                   </button>
                   
                   <button 
-                    onClick={() => setShowAuthScreen(false)}
-                    className="text-[10px] rowina-mono text-zinc-700 hover:text-zinc-500 transition-all uppercase tracking-widest text-center"
+                    type="button"
+                    onClick={enterGuestMode}
+                    className="text-[10px] rowina-mono text-zinc-400 hover:text-rowina-blue transition-all uppercase tracking-widest text-center cursor-pointer"
                   >
                     Guest Bypass
                   </button>
@@ -4842,6 +5797,19 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-rowina-black text-zinc-100 p-6 md:p-12 max-w-2xl mx-auto pb-32">
+      <input
+        ref={logoFileInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/webp,image/svg+xml"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          e.target.value = '';
+          if (file) {
+            handleUploadBusinessLogo(file);
+          }
+        }}
+      />
       {/* Global Error Toast */}
       <AnimatePresence>
         {globalError && (
@@ -4897,7 +5865,17 @@ export default function App() {
       {/* Header */}
       <header className="mb-12">
         <div className="flex justify-between items-start gap-4 mb-4">
-          <h1 className="text-4xl sm:text-6xl rowina-title font-bold">Rowina<br />Sales</h1>
+          <div className="flex items-center gap-3 sm:gap-4">
+            {businessLogo && (
+              <img
+                src={businessLogo}
+                alt="Business Logo"
+                referrerPolicy="no-referrer"
+                className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl object-contain bg-white/5 border border-zinc-800 p-1.5 shrink-0 shadow-lg"
+              />
+            )}
+            <h1 className="text-4xl sm:text-6xl rowina-title font-bold">Rowina<br />Sales</h1>
+          </div>
           <div className="flex flex-wrap gap-2 sm:gap-3 items-start justify-end">
             <div className="flex flex-col gap-2">
               {stores.length > 0 && (
@@ -4919,9 +5897,9 @@ export default function App() {
                 </div>
               )}
               <div className="px-3 py-1 bg-zinc-900 rounded-full border border-zinc-800 text-[8px] rowina-mono font-bold uppercase tracking-wider flex items-center gap-1.5">
-                <span className={cn("w-1.5 h-1.5 rounded-full", userRole === 'executive' ? "bg-rowina-blue" : "bg-zinc-500")} />
-                <span className={userRole === 'executive' ? "text-rowina-blue" : "text-zinc-400"}>
-                  {userRole.toUpperCase()}
+                <span className={cn("w-1.5 h-1.5 rounded-full", !user && isGuestMode ? "bg-amber-400" : (userRole === 'executive' ? "bg-rowina-blue" : "bg-zinc-500"))} />
+                <span className={!user && isGuestMode ? "text-amber-400" : (userRole === 'executive' ? "text-rowina-blue" : "text-zinc-400")}>
+                  {!user && isGuestMode ? 'GUEST' : userRole.toUpperCase()}
                 </span>
               </div>
               <select 
@@ -4997,6 +5975,36 @@ export default function App() {
         </div>
       </header>
 
+      {/* Automatic Offline Access & Cloud Sync Status Bar */}
+      {(!isOnline || offlineSyncQueue.length > 0 || isSyncingQueue) && (
+        <div className={cn(
+          "border p-4 rounded-2xl mb-6 flex flex-col sm:flex-row sm:items-center justify-between gap-3",
+          !isOnline
+            ? "bg-amber-500/10 border-amber-500/30 text-amber-200"
+            : "bg-rowina-blue/10 border-rowina-blue/30 text-rowina-blue"
+        )}>
+          <div className="flex items-center gap-3">
+            {!isOnline ? (
+              <WifiOff size={18} className="text-amber-400 shrink-0" />
+            ) : (
+              <RefreshCw size={18} className={cn("text-rowina-blue shrink-0", (isSyncingQueue || offlineSyncQueue.length > 0) && "animate-spin")} />
+            )}
+            <div>
+              <p className="text-[10px] rowina-mono font-bold uppercase tracking-wider">
+                {!isOnline
+                  ? 'Offline Mode Active — New entries update immediately & sync automatically once online'
+                  : `Auto-Syncing ${offlineSyncQueue.length} saved ${offlineSyncQueue.length === 1 ? 'entry' : 'entries'} to cloud...`}
+              </p>
+              {offlineSyncQueue.length > 0 && !isOnline && (
+                <p className="text-[9px] rowina-mono text-amber-300/80 uppercase tracking-widest mt-0.5">
+                  {offlineSyncQueue.length} {offlineSyncQueue.length === 1 ? 'entry' : 'entries'} saved locally — automatic cloud sync queued
+                </p>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* External Notifications Command Banner (WhatsApp-Style) */}
       {userProfile && (
         <div className="bg-rowina-gray border border-zinc-800 p-5 rounded-[24px] mb-8 flex flex-col sm:flex-row sm:items-center justify-between gap-4 animate-in fade-in slide-in-from-top-4 duration-300">
@@ -5030,7 +6038,9 @@ export default function App() {
                 if (!userProfile) return;
                 const next = userProfile.lowStockSoundEnabled === false;
                 try {
-                  await updateDoc(doc(db, 'users', userProfile.id), { lowStockSoundEnabled: next });
+                  if (user?.uid && userProfile.id !== 'guest') {
+                    await updateDoc(doc(db, 'users', userProfile.id), { lowStockSoundEnabled: next });
+                  }
                   setUserProfile({ ...userProfile, lowStockSoundEnabled: next });
                   if (next) playLowStockAlertSound();
                 } catch (err) {
@@ -5051,6 +6061,7 @@ export default function App() {
 
             <button 
               onClick={async () => {
+                if (!userProfile) return;
                 const next = !userProfile.externalNotificationsEnabled;
                 if (next && "Notification" in window) {
                   const permission = await Notification.requestPermission();
@@ -5069,7 +6080,9 @@ export default function App() {
                   }
                 }
                 try {
-                  await updateDoc(doc(db, 'users', userProfile.id), { externalNotificationsEnabled: next });
+                  if (user?.uid && userProfile.id !== 'guest') {
+                    await updateDoc(doc(db, 'users', userProfile.id), { externalNotificationsEnabled: next });
+                  }
                   setUserProfile({ ...userProfile, externalNotificationsEnabled: next });
                 } catch (err) {
                   handleFirestoreError(err, OperationType.UPDATE, `users/${userProfile.id}`);
@@ -5108,7 +6121,14 @@ export default function App() {
           { id: 'subscription', label: 'SUBSCRIPTION' },
           { id: 'security', label: 'SECURITY' },
           { id: 'help', label: 'HELP' },
-        ].filter(tab => userRole === 'executive' || (tab.id !== 'alerts' && tab.id !== 'staff' && tab.id !== 'stores' && tab.id !== 'subscription')).map((tab) => (
+        ].filter(tab => {
+          if (!user && isGuestMode) {
+            return tab.id !== 'staff' && tab.id !== 'subscription';
+          }
+          if (userRole === 'executive') return true;
+          if (tab.id === 'portfolio' && !canAccessPeriodBreakdown) return false;
+          return tab.id !== 'alerts' && tab.id !== 'staff' && tab.id !== 'stores' && tab.id !== 'subscription';
+        }).map((tab) => (
           <button
             key={tab.id}
             onClick={() => {
@@ -5447,7 +6467,7 @@ export default function App() {
             })()}
 
             {/* Period Breakdown Card (opens like Store item cards) */}
-            {(() => {
+            {canAccessPeriodBreakdown && (() => {
               const periodLabel = timePeriod === 'daily'
                 ? 'TODAY'
                 : timePeriod === 'weekly'
@@ -5474,12 +6494,18 @@ export default function App() {
                     <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
                       {periodLabel} • {salesCount} {salesCount === 1 ? 'SALE' : 'SALES'} • {expensesCount} {expensesCount === 1 ? 'EXPENSE' : 'EXPENSES'}
                     </p>
-                    <p className={cn(
-                      "rowina-mono text-[9px] mt-2 uppercase",
-                      stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
-                    )}>
-                      NET PROFIT: {f(stats.current.netProfit)} ({stats.current.margin.toFixed(1)}% MARGIN)
-                    </p>
+                    {isLimitedBreakdownView ? (
+                      <p className="rowina-mono text-[9px] mt-2 uppercase text-rowina-blue">
+                        LIMITED ACCESS • PROFIT &amp; COGS RESTRICTED
+                      </p>
+                    ) : (
+                      <p className={cn(
+                        "rowina-mono text-[9px] mt-2 uppercase",
+                        stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                      )}>
+                        NET PROFIT: {f(stats.current.netProfit)} ({stats.current.margin.toFixed(1)}% MARGIN)
+                      </p>
+                    )}
                   </div>
                   <div className="text-right flex items-center gap-3">
                     <div>
@@ -5613,33 +6639,50 @@ export default function App() {
                       <div>
                         <h2 className="text-2xl sm:text-4xl font-bold rowina-title mb-2">Financial Breakdown</h2>
                         <p className="rowina-mono text-[10px] sm:text-xs text-zinc-500 uppercase tracking-widest">
-                          {periodLabel} • {paymentLabel}
+                          {periodLabel} • {paymentLabel}{isLimitedBreakdownView ? ' • LIMITED ACCESS' : ''}
                         </p>
                       </div>
-                      <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
-                        <div>
-                          <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Net Profit</p>
-                          <p className={cn(
-                            "text-xl sm:text-2xl font-bold leading-tight",
-                            stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
-                          )}>
-                            {f(stats.current.netProfit)}
-                          </p>
+                      {isLimitedBreakdownView ? (
+                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
+                          <div>
+                            <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Period Revenue</p>
+                            <p className="text-xl sm:text-2xl font-bold leading-tight text-rowina-blue">
+                              {f(stats.current.revenue)}
+                            </p>
+                          </div>
+                          <div className="pl-4 border-l border-zinc-800 text-right">
+                            <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Expenses</p>
+                            <p className="text-xs font-bold rowina-mono text-white">
+                              {f(stats.current.totalExpenses)}
+                            </p>
+                          </div>
                         </div>
-                        <div className="pl-4 border-l border-zinc-800 text-right">
-                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
-                          <p className={cn(
-                            "text-xs font-bold rowina-mono",
-                            stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
-                          )}>
-                            {stats.current.margin.toFixed(1)}%
-                          </p>
+                      ) : (
+                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end">
+                          <div>
+                            <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Net Profit</p>
+                            <p className={cn(
+                              "text-xl sm:text-2xl font-bold leading-tight",
+                              stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                            )}>
+                              {f(stats.current.netProfit)}
+                            </p>
+                          </div>
+                          <div className="pl-4 border-l border-zinc-800 text-right">
+                            <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
+                            <p className={cn(
+                              "text-xs font-bold rowina-mono",
+                              stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
+                            )}>
+                              {stats.current.margin.toFixed(1)}%
+                            </p>
+                          </div>
                         </div>
-                      </div>
+                      )}
                     </div>
 
-                    {/* Detailed Breakdown Grid: Total Revenue, Total Expenses, Net Profit */}
-                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
+                    {/* Detailed Breakdown Grid: Total Revenue, Total Expenses (+ Net Profit for Executive/Guest) */}
+                    <div className={cn("grid grid-cols-1 gap-4", isLimitedBreakdownView ? "lg:grid-cols-2" : "lg:grid-cols-3")}>
                       {/* Total Revenue */}
                       <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
                         <div className="space-y-5">
@@ -5732,10 +6775,17 @@ export default function App() {
                               <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Operating Exp</p>
                               <p className="text-sm font-bold text-white mt-0.5">{f(stats.current.totalExpenses)}</p>
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Cost of Goods</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(b.cogs)}</p>
-                            </div>
+                            {!isLimitedBreakdownView ? (
+                              <div>
+                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Cost of Goods</p>
+                                <p className="text-sm font-bold text-white mt-0.5">{f(b.cogs)}</p>
+                              </div>
+                            ) : (
+                              <div>
+                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Exp % of Rev</p>
+                                <p className="text-sm font-bold text-white mt-0.5">{expenseRatio.toFixed(1)}%</p>
+                              </div>
+                            )}
                             <div>
                               <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Expense Entries</p>
                               <p className="text-sm font-bold text-white mt-0.5">{b.expensesCount}</p>
@@ -5744,10 +6794,12 @@ export default function App() {
                               <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Avg Expense</p>
                               <p className="text-sm font-bold text-white mt-0.5">{f(b.avgExpenseValue)}</p>
                             </div>
-                            <div className="col-span-2">
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Total Cost Outflow (COGS + Exp)</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(b.totalOutflow)}</p>
-                            </div>
+                            {!isLimitedBreakdownView && (
+                              <div className="col-span-2">
+                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Total Cost Outflow (COGS + Exp)</p>
+                                <p className="text-sm font-bold text-white mt-0.5">{f(b.totalOutflow)}</p>
+                              </div>
+                            )}
                           </div>
                         </div>
 
@@ -5770,7 +6822,8 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Net Profit */}
+                      {/* Net Profit (Executive / Guest Only) */}
+                      {!isLimitedBreakdownView && (
                       <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5">
                         <div className="space-y-5">
                           <div className="flex items-start justify-between gap-2">
@@ -5846,7 +6899,17 @@ export default function App() {
                           </div>
                         </div>
                       </div>
+                      )}
                     </div>
+
+                    {isLimitedBreakdownView && (
+                      <div className="bg-rowina-gray/60 border border-zinc-800/80 p-4 rounded-2xl flex items-center gap-3">
+                        <Lock size={15} className="text-rowina-blue shrink-0" />
+                        <p className="rowina-mono text-[10px] text-zinc-400 uppercase tracking-wider">
+                          Executive clearance required: Net Profit, Gross Profit, Profit Margin, and Cost of Goods Sold (COGS) are restricted in employee limited access.
+                        </p>
+                      </div>
+                    )}
                   </div>
                 );
               })()
@@ -5867,6 +6930,21 @@ export default function App() {
                 <div className="flex flex-wrap justify-between items-center gap-3 mb-6">
                   <h2 className="text-2xl font-bold rowina-title">Stock Store</h2>
                   <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+                    {canManageBusinessLogo && (
+                      <button
+                        type="button"
+                        onClick={() => logoFileInputRef.current?.click()}
+                        className="text-[10px] rowina-mono text-zinc-300 border border-zinc-700 px-3 sm:px-4 py-2 rounded-full hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center gap-2 cursor-pointer"
+                        title="Upload or change business logo"
+                      >
+                        {businessLogo ? (
+                          <img src={businessLogo} alt="Logo" className="w-3.5 h-3.5 rounded object-contain" />
+                        ) : (
+                          <ImageIcon size={14} />
+                        )}
+                        {businessLogo ? 'CHANGE LOGO' : 'UPLOAD LOGO'}
+                      </button>
+                    )}
                     <button 
                       type="button"
                       onClick={() => requireAuth(() => { closeAllModals(); setIsCsvImportModalOpen(true); })}
@@ -6655,6 +7733,7 @@ export default function App() {
                     sale={selectedHistorySale}
                     product={products.find(p => p.id === selectedHistorySale.productId)}
                     store={stores.find(st => st.id === selectedHistorySale.storeId)}
+                    businessLogo={businessLogo || undefined}
                     issuedBy={userProfile?.displayName || userProfile?.email || undefined}
                     customerPhone={matchedClientPhone}
                     backLabel="BACK TO HISTORY"
@@ -7140,6 +8219,7 @@ export default function App() {
                     sale={selectedReceiptSale}
                     product={products.find(p => p.id === selectedReceiptSale.productId)}
                     store={stores.find(st => st.id === selectedReceiptSale.storeId)}
+                    businessLogo={businessLogo || undefined}
                     issuedBy={userProfile?.displayName || userProfile?.email || undefined}
                     customerPhone={matchedClientPhone}
                     backLabel="BACK TO RECEIPTS"
@@ -7753,7 +8833,9 @@ export default function App() {
                         if (!userProfile) return;
                         const next = !userProfile.externalNotificationsEnabled;
                         try {
-                          await updateDoc(doc(db, 'users', userProfile.id), { externalNotificationsEnabled: next });
+                          if (user?.uid && userProfile.id !== 'guest') {
+                            await updateDoc(doc(db, 'users', userProfile.id), { externalNotificationsEnabled: next });
+                          }
                           setUserProfile({ ...userProfile, externalNotificationsEnabled: next });
                         } catch (err) {
                           handleFirestoreError(err, OperationType.UPDATE, `users/${userProfile.id}`);
@@ -7876,7 +8958,9 @@ export default function App() {
                       if (!userProfile) return;
                       const next = userProfile.notificationsEnabled === false;
                       try {
-                        await updateDoc(doc(db, 'users', userProfile.id), { notificationsEnabled: next });
+                        if (user?.uid && userProfile.id !== 'guest') {
+                          await updateDoc(doc(db, 'users', userProfile.id), { notificationsEnabled: next });
+                        }
                         setUserProfile({ ...userProfile, notificationsEnabled: next });
                       } catch (err) {
                         handleFirestoreError(err, OperationType.UPDATE, 'users');
@@ -8008,7 +9092,14 @@ export default function App() {
                         <button 
                           onClick={async () => {
                             try {
-                              await updateDoc(doc(db, 'triggeredAlerts', alert.id), { isRead: true });
+                              await commitOfflineFirst({
+                                label: 'Mark alert read',
+                                ops: [{ op: 'update', collection: 'triggeredAlerts', id: alert.id, data: { isRead: true } }],
+                                commitPromise: () => updateDoc(doc(db, 'triggeredAlerts', alert.id), { isRead: true }),
+                                onImmediateLocalUpdate: () => {
+                                  setTriggeredAlerts(prev => prev.map(a => a.id === alert.id ? { ...a, isRead: true } : a));
+                                }
+                              });
                             } catch (err) {
                               handleFirestoreError(err, OperationType.UPDATE, 'triggeredAlerts');
                             }
@@ -8096,9 +9187,84 @@ export default function App() {
           >
             <div className="space-y-2">
               <h2 className="text-2xl font-bold rowina-title">Security &amp; Backup</h2>
-              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Configure App Lock, Access &amp; Full Data Backup</p>
+              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest mt-1">Configure App Lock, Business Logo, Offline Sync &amp; Data Backup</p>
             </div>
 
+            <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+                <div className="flex items-center gap-4 text-rowina-blue">
+                  <div className="w-16 h-16 rounded-2xl border border-zinc-700/70 bg-rowina-black flex items-center justify-center overflow-hidden shrink-0">
+                    {businessLogo ? (
+                      <img
+                        src={businessLogo}
+                        alt="Business Logo Preview"
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-contain p-1.5"
+                      />
+                    ) : (
+                      <ImageIcon size={26} className="text-rowina-blue" />
+                    )}
+                  </div>
+                  <div>
+                    <h3 className="text-white font-bold">Business Logo &amp; Offline App</h3>
+                    <p className="text-zinc-500 text-xs">
+                      {canManageBusinessLogo
+                        ? 'Upload a PNG, JPG, SVG, or WebP logo to brand your dashboard header, printed receipts, and PDF downloads.'
+                        : 'Business logo uploads are restricted to executives.'}
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                {canManageBusinessLogo && (
+                  <button
+                    type="button"
+                    onClick={() => logoFileInputRef.current?.click()}
+                    className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase rowina-pill-active flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Upload size={15} /> {businessLogo ? 'CHANGE BUSINESS LOGO' : 'UPLOAD BUSINESS LOGO'}
+                  </button>
+                )}
+                {canManageBusinessLogo && businessLogo ? (
+                  <button
+                    type="button"
+                    onClick={handleRemoveBusinessLogo}
+                    className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase border border-rose-500/30 bg-rowina-black text-rose-500 hover:bg-rose-500/10 transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Trash2 size={15} /> REMOVE LOGO
+                  </button>
+                ) : (showInstallButton || (isIOS && !isStandalone)) ? (
+                  <button
+                    type="button"
+                    onClick={handleInstallClick}
+                    className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase border border-zinc-700 bg-rowina-black text-white hover:border-rowina-blue hover:text-rowina-blue transition-all flex items-center justify-center gap-2 cursor-pointer"
+                  >
+                    <Download size={15} /> INSTALL OFFLINE APP
+                  </button>
+                ) : (
+                  <div className="py-4 px-5 rounded-2xl font-bold rowina-mono text-[10px] tracking-widest uppercase border border-zinc-800 bg-rowina-black text-zinc-400 flex items-center justify-center gap-2">
+                    {isOnline ? <Wifi size={15} className="text-emerald-500" /> : <WifiOff size={15} className="text-amber-400" />}
+                    {isOnline
+                      ? (offlineSyncQueue.length > 0 ? `AUTO-SYNCING (${offlineSyncQueue.length})...` : 'AUTO-SYNC & OFFLINE READY')
+                      : `OFFLINE (${offlineSyncQueue.length} SAVED)`}
+                  </div>
+                )}
+              </div>
+
+              {offlineSyncQueue.length > 0 && (
+                <div className="flex items-center gap-2 pt-2 border-t border-zinc-800/80">
+                  <RefreshCw size={12} className={cn("text-rowina-blue shrink-0", isOnline && "animate-spin")} />
+                  <p className="rowina-mono text-[10px] text-zinc-400 uppercase">
+                    {isOnline
+                      ? `Automatically syncing ${offlineSyncQueue.length} saved offline ${offlineSyncQueue.length === 1 ? 'entry' : 'entries'}...`
+                      : `${offlineSyncQueue.length} offline ${offlineSyncQueue.length === 1 ? 'change' : 'changes'} saved locally — will sync automatically when connected`}
+                  </p>
+                </div>
+              )}
+            </div>
+
+            {(userRole === 'executive' || isGuestMode) && (
             <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
               <div className="flex items-center gap-4 text-rowina-blue">
                 <Save size={28} />
@@ -8142,7 +9308,9 @@ export default function App() {
                 </button>
               </div>
             </div>
+            )}
 
+            {user ? (
             <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-8">
               <div className="flex items-center gap-4 text-rowina-blue">
                 <Fingerprint size={32} />
@@ -8220,6 +9388,24 @@ export default function App() {
                 </button>
               </div>
             </div>
+            ) : (
+            <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+              <div className="flex items-center gap-4">
+                <Fingerprint size={28} className="text-rowina-blue shrink-0" />
+                <div>
+                  <h3 className="text-white font-bold">Cloud Sync &amp; App Lock</h3>
+                  <p className="text-zinc-500 text-xs">Sign in to enable multi-device cloud sync, staff permissions, and server-backed App Lock.</p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAuthScreen(true)}
+                className="px-5 py-3 rounded-2xl rowina-pill-active rowina-mono text-[10px] font-bold uppercase tracking-widest shrink-0 cursor-pointer"
+              >
+                SIGN IN
+              </button>
+            </div>
+            )}
 
             {user?.email && !user.providerData?.some(p => p.providerId === 'password') && (
               <div className="bg-rowina-gray border border-zinc-800 p-8 rounded-[40px] space-y-6">
@@ -8281,7 +9467,24 @@ export default function App() {
                 onClick={() => {
                   closeAllModals();
                   setEditingStaff(null);
-                  setStaffForm(safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm()));
+                  const draft = safeStorage.getJSON<Partial<typeof staffForm>>('rowina_draft_staff', {});
+                  const defaultStores =
+                    Array.isArray(draft.assignedStoreIds) && draft.assignedStoreIds.length > 0
+                      ? draft.assignedStoreIds
+                      : selectedStoreId !== 'ALL' && stores.some(s => s.id === selectedStoreId)
+                        ? [selectedStoreId]
+                        : stores.length === 1
+                          ? [stores[0].id]
+                          : [];
+                  setStaffForm({
+                    email: draft.email || '',
+                    displayName: draft.displayName || '',
+                    role: draft.role === 'executive' ? 'executive' : 'employee',
+                    assignedStoreIds: defaultStores,
+                    canViewFinancialBreakdown: draft.canViewFinancialBreakdown !== false,
+                    canUploadLogo: false,
+                    tempPassword: ''
+                  });
                   setIsStaffModalOpen(true);
                 }}
                 className="w-10 h-10 rounded-full rowina-pill-active flex items-center justify-center cursor-pointer active:scale-95 transition-transform"
@@ -8327,7 +9530,24 @@ export default function App() {
                           onClick={() => {
                             closeAllModals();
                             setEditingStaff(null);
-                            setStaffForm(safeStorage.getJSON('rowina_draft_staff', getDefaultStaffForm()));
+                            const draft = safeStorage.getJSON<Partial<typeof staffForm>>('rowina_draft_staff', {});
+                            const defaultStores =
+                              Array.isArray(draft.assignedStoreIds) && draft.assignedStoreIds.length > 0
+                                ? draft.assignedStoreIds
+                                : selectedStoreId !== 'ALL' && stores.some(s => s.id === selectedStoreId)
+                                  ? [selectedStoreId]
+                                  : stores.length === 1
+                                    ? [stores[0].id]
+                                    : [];
+                            setStaffForm({
+                              email: draft.email || '',
+                              displayName: draft.displayName || '',
+                              role: draft.role === 'executive' ? 'executive' : 'employee',
+                              assignedStoreIds: defaultStores,
+                              canViewFinancialBreakdown: draft.canViewFinancialBreakdown !== false,
+                              canUploadLogo: false,
+                              tempPassword: ''
+                            });
                             setIsStaffModalOpen(true);
                           }}
                           className="rowina-pill-active px-6 py-2 rounded-full text-[10px] rowina-mono font-bold cursor-pointer active:scale-95 transition-transform"
@@ -8362,9 +9582,20 @@ export default function App() {
                             onClick={async () => {
                               try {
                                 const newRole: UserRole = member.role === 'executive' ? 'employee' : 'executive';
-                                await updateDoc(doc(db, 'users', member.id), { role: newRole, tempPassword: deleteField() });
-                                setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
-                                setGlobalSuccess(`${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`);
+                                const ownerUid = member.ownerId || accountOwnerId || user?.uid || '';
+                                const result = await commitOfflineFirst({
+                                  label: `Role change: ${member.displayName || member.email}`,
+                                  ops: [{ op: 'update', collection: 'users', id: member.id, data: { role: newRole, ownerId: ownerUid } }],
+                                  commitPromise: () => updateDoc(doc(db, 'users', member.id), { role: newRole, tempPassword: deleteField() }),
+                                  onImmediateLocalUpdate: () => {
+                                    setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
+                                  }
+                                });
+                                setGlobalSuccess(
+                                  result.queuedOffline
+                                    ? `${member.displayName || member.email} updated offline — auto-syncs when online.`
+                                    : `${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`
+                                );
                               } catch (err) {
                                 setGlobalError("Failed to update staff role.");
                                 handleFirestoreError(err, OperationType.UPDATE, `users/${member.id}`);
@@ -8377,6 +9608,14 @@ export default function App() {
                           >
                             {member.role === 'executive' ? 'EXEC' : 'STAFF'}
                           </button>
+                          {member.role !== 'executive' && (
+                            <span className={cn(
+                              "px-2 py-0.5 rounded text-[8px] font-bold rowina-mono uppercase",
+                              member.canViewFinancialBreakdown !== false ? "bg-rowina-blue/10 text-rowina-blue" : "bg-zinc-900 text-zinc-600"
+                            )}>
+                              {member.canViewFinancialBreakdown !== false ? 'LIMITED BREAKDOWN' : 'NO BREAKDOWN'}
+                            </span>
+                          )}
                           {member.assignedStoreIds && member.assignedStoreIds.length > 0 ? (
                             member.assignedStoreIds.map(storeId => {
                               const store = stores.find(s => s.id === storeId);
@@ -8405,6 +9644,8 @@ export default function App() {
                             role: member.role || 'employee', 
                             displayName: member.displayName || '',
                             assignedStoreIds: member.assignedStoreIds || [],
+                            canViewFinancialBreakdown: member.canViewFinancialBreakdown !== false,
+                            canUploadLogo: member.role === 'executive',
                             tempPassword: ''
                           });
                           setIsStaffModalOpen(true);
@@ -9108,16 +10349,61 @@ export default function App() {
                   <>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">DISPLAY NAME</label>
-                      <input type="text" placeholder="NAME" value={staffForm.displayName} onChange={e => setStaffForm({ ...staffForm, displayName: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none" />
+                      <input
+                        type="text"
+                        placeholder="FULL NAME"
+                        value={staffForm.displayName}
+                        onChange={e => {
+                          if (globalError) setGlobalError(null);
+                          setStaffForm({ ...staffForm, displayName: e.target.value });
+                        }}
+                        className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none"
+                      />
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">EMAIL ADDRESS</label>
-                      <input type="email" placeholder="EMAIL" value={staffForm.email} onChange={e => setStaffForm({ ...staffForm, email: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none" disabled={!!editingStaff} />
+                      <input
+                        type="email"
+                        placeholder="STAFF@COMPANY.COM"
+                        value={staffForm.email}
+                        onChange={e => {
+                          if (globalError) setGlobalError(null);
+                          setStaffForm({ ...staffForm, email: e.target.value });
+                        }}
+                        className={cn(
+                          "w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none",
+                          editingStaff && "opacity-60 cursor-not-allowed"
+                        )}
+                        disabled={!!editingStaff}
+                      />
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">ASSIGN LOGIN PASSWORD</label>
-                      <input type="password" placeholder="STAFF PASSWORD (MIN 6 CHARS)" value={staffForm.tempPassword || ''} onChange={e => setStaffForm({ ...staffForm, tempPassword: e.target.value })} className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 text-sm focus:border-rowina-blue outline-none font-mono" />
-                      <p className="text-[8px] text-zinc-600 px-2 uppercase tracking-tight">Optional temporary login password (min 6 characters) for staff first-time sign-in.</p>
+                      <div className="relative">
+                        <input
+                          type={showStaffPassword ? "text" : "password"}
+                          placeholder="STAFF PASSWORD (MIN 6 CHARS)"
+                          value={staffForm.tempPassword || ''}
+                          onChange={e => {
+                            if (globalError) setGlobalError(null);
+                            setStaffForm({ ...staffForm, tempPassword: e.target.value });
+                          }}
+                          className="w-full bg-rowina-black border border-zinc-800 rounded-2xl px-6 py-4 pr-12 text-sm focus:border-rowina-blue outline-none font-mono"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowStaffPassword(prev => !prev)}
+                          className="absolute right-4 top-1/2 -translate-y-1/2 text-zinc-500 hover:text-zinc-300 cursor-pointer"
+                          aria-label={showStaffPassword ? "Hide password" : "Show password"}
+                        >
+                          {showStaffPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                        </button>
+                      </div>
+                      <p className="text-[8px] text-zinc-500 px-2 uppercase tracking-tight">
+                        {editingStaff
+                          ? "Enter a new password for pending staff, or leave blank to keep current login."
+                          : "Set a 6+ char temporary password for email login (or leave blank if they will use Sign Up / Google)."}
+                      </p>
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">USER ROLE</label>
@@ -9126,7 +10412,7 @@ export default function App() {
                           type="button"
                           onClick={() => setStaffForm({ ...staffForm, role: 'employee' })}
                           className={cn(
-                            "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all",
+                            "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all cursor-pointer",
                             staffForm.role === 'employee' ? "bg-zinc-700 text-white" : "text-zinc-500"
                           )}
                         >
@@ -9136,7 +10422,7 @@ export default function App() {
                           type="button"
                           onClick={() => setStaffForm({ ...staffForm, role: 'executive' })}
                           className={cn(
-                            "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all",
+                            "flex-1 py-3 rounded-xl text-[10px] font-bold rowina-mono transition-all cursor-pointer",
                             staffForm.role === 'executive' ? "bg-rowina-blue text-black" : "text-zinc-500"
                           )}
                         >
@@ -9145,43 +10431,98 @@ export default function App() {
                       </div>
                     </div>
                     <div className="space-y-2">
-                      <label className="text-[10px] rowina-mono text-zinc-500 ml-2">ASSIGNED STORES</label>
+                      <div className="flex items-center justify-between px-2">
+                        <label className="text-[10px] rowina-mono text-zinc-500">ASSIGNED STORES</label>
+                        {stores.length > 1 && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const allSelected = (staffForm.assignedStoreIds || []).length === stores.length;
+                              setStaffForm({ ...staffForm, assignedStoreIds: allSelected ? [] : stores.map(s => s.id) });
+                            }}
+                            className="text-[9px] rowina-mono text-rowina-blue hover:underline uppercase cursor-pointer"
+                          >
+                            {(staffForm.assignedStoreIds || []).length === stores.length ? 'Clear All' : 'Select All'}
+                          </button>
+                        )}
+                      </div>
                       {stores.length === 0 ? (
                         <p className="text-[9px] rowina-mono text-zinc-500 bg-rowina-black border border-zinc-800 rounded-xl px-4 py-3 uppercase">
-                          No stores available yet — create a store in the Stores tab first.
+                          No stores available yet — you can assign stores after creating one in Stores tab.
                         </p>
                       ) : (
-                        <div className="grid grid-cols-2 gap-2">
-                          {stores.map(store => (
-                            <button
-                              type="button"
-                              key={store.id}
-                              onClick={() => {
-                                const current = staffForm.assignedStoreIds || [];
-                                const next = current.includes(store.id) 
-                                  ? current.filter(id => id !== store.id)
-                                  : [...current, store.id];
-                                setStaffForm({ ...staffForm, assignedStoreIds: next });
-                              }}
-                              className={cn(
-                                "px-4 py-3 rounded-xl text-[8px] font-bold rowina-mono transition-all border",
-                                staffForm.assignedStoreIds?.includes(store.id) 
-                                  ? "bg-rowina-blue/10 border-rowina-blue text-rowina-blue" 
-                                  : "bg-rowina-black border-zinc-800 text-zinc-500"
-                              )}
-                            >
-                              {store.name.toUpperCase()}
-                            </button>
-                          ))}
-                        </div>
+                        <>
+                          <div className="grid grid-cols-2 gap-2">
+                            {stores.map(store => (
+                              <button
+                                type="button"
+                                key={store.id}
+                                onClick={() => {
+                                  const current = staffForm.assignedStoreIds || [];
+                                  const next = current.includes(store.id) 
+                                    ? current.filter(id => id !== store.id)
+                                    : [...current, store.id];
+                                  setStaffForm({ ...staffForm, assignedStoreIds: next });
+                                }}
+                                className={cn(
+                                  "px-4 py-3 rounded-xl text-[8px] font-bold rowina-mono transition-all border cursor-pointer",
+                                  staffForm.assignedStoreIds?.includes(store.id) 
+                                    ? "bg-rowina-blue/10 border-rowina-blue text-rowina-blue" 
+                                    : "bg-rowina-black border-zinc-800 text-zinc-500"
+                                )}
+                              >
+                                {store.name.toUpperCase()}
+                              </button>
+                            ))}
+                          </div>
+                          {staffForm.role === 'employee' && (staffForm.assignedStoreIds || []).length === 0 && (
+                            <p className="text-[8px] rowina-mono text-amber-400 px-2 uppercase">
+                              Tip: Select at least one store so this staff member can view stock &amp; log sales.
+                            </p>
+                          )}
+                        </>
                       )}
                     </div>
+                    {staffForm.role === 'employee' && (
+                      <div className="space-y-2">
+                        <label className="text-[10px] rowina-mono text-zinc-500 ml-2">EMPLOYEE SECTION ACCESS</label>
+                        <div className="space-y-2">
+                          <button
+                            type="button"
+                            onClick={() => setStaffForm({ ...staffForm, canViewFinancialBreakdown: !staffForm.canViewFinancialBreakdown })}
+                            className={cn(
+                              "w-full p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-all cursor-pointer",
+                              staffForm.canViewFinancialBreakdown
+                                ? "bg-rowina-blue/10 border-rowina-blue/40 text-white"
+                                : "bg-rowina-black border-zinc-800 text-zinc-500"
+                            )}
+                          >
+                            <div>
+                              <p className="text-[10px] rowina-mono font-bold uppercase tracking-wider">Period Financial Breakdown (Limited)</p>
+                              <p className="text-[9px] text-zinc-400 mt-0.5">Shows revenue, sales, and expenses — hides profit, margin &amp; COGS</p>
+                            </div>
+                            <span className={cn(
+                              "px-2.5 py-1 rounded-lg text-[8px] rowina-mono font-bold uppercase shrink-0",
+                              staffForm.canViewFinancialBreakdown ? "bg-rowina-blue text-black" : "bg-zinc-800 text-zinc-400"
+                            )}>
+                              {staffForm.canViewFinancialBreakdown ? 'ENABLED' : 'HIDDEN'}
+                            </span>
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                    {globalError && (
+                      <div className="bg-rose-500/10 border border-rose-500/30 rounded-2xl px-4 py-3 text-rose-400 text-[10px] rowina-mono font-bold uppercase tracking-wider flex items-center gap-2">
+                        <AlertTriangle size={14} className="shrink-0" />
+                        <span>{globalError}</span>
+                      </div>
+                    )}
                     <button 
                       type="button"
                       onClick={handleAddStaff} 
                       disabled={isSubmitting}
                       className={cn(
-                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest uppercase transition-all",
+                        "w-full py-5 rounded-2xl font-bold rowina-mono text-sm tracking-widest uppercase transition-all cursor-pointer",
                         isSubmitting ? "bg-zinc-800 text-zinc-500 cursor-not-allowed" : "rowina-pill-active"
                       )}
                     >

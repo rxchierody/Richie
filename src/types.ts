@@ -131,6 +131,8 @@ export interface UserProfile {
   displayName: string;
   assignedStoreIds?: string[];
   ownerId?: string;
+  canViewFinancialBreakdown?: boolean;
+  canUploadLogo?: boolean;
   notificationsEnabled?: boolean;
   externalNotificationsEnabled?: boolean;
   lowStockSoundEnabled?: boolean;

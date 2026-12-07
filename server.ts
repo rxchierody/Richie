@@ -50,6 +50,8 @@ secDb.exec(`
     display_name TEXT NOT NULL,
     role TEXT NOT NULL CHECK (role IN ('executive', 'employee')),
     assigned_store_ids TEXT NOT NULL DEFAULT '[]',
+    can_view_financial_breakdown INTEGER NOT NULL DEFAULT 1,
+    can_upload_logo INTEGER NOT NULL DEFAULT 1,
     password_hash TEXT NOT NULL,
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL
@@ -86,6 +88,128 @@ secDb.exec(`
     created_at TEXT NOT NULL
   );
 `);
+
+function getTableColumns(tableName: string): Set<string> {
+  try {
+    const cols = secDb.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{ name: string }>;
+    return new Set(cols.map((c) => c.name));
+  } catch {
+    return new Set();
+  }
+}
+
+function ensureSecuritySchema() {
+  const migrate = secDb.transaction(() => {
+    const appLockCols = getTableColumns("app_locks");
+    if (appLockCols.has("salt") || !appLockCols.has("secret_hash")) {
+      secDb.exec(`
+        ALTER TABLE app_locks RENAME TO app_locks_legacy;
+        CREATE TABLE app_locks (
+          uid TEXT PRIMARY KEY,
+          lock_type TEXT NOT NULL CHECK (lock_type IN ('pin', 'password')),
+          secret_hash TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      if (appLockCols.has("uid") && appLockCols.has("lock_type") && appLockCols.has("secret_hash")) {
+        secDb.exec(`
+          INSERT OR IGNORE INTO app_locks (uid, lock_type, secret_hash, updated_at)
+          SELECT uid,
+                 CASE WHEN lock_type IN ('pin', 'password') THEN lock_type ELSE 'pin' END,
+                 CASE WHEN salt IS NOT NULL AND instr(secret_hash, ':') = 0 THEN salt || ':' || secret_hash ELSE secret_hash END,
+                 COALESCE(updated_at, datetime('now'))
+          FROM app_locks_legacy;
+        `);
+      }
+      secDb.exec(`DROP TABLE IF EXISTS app_locks_legacy;`);
+    }
+
+    const staffCols = getTableColumns("staff_invites");
+    if (staffCols.has("salt") || !staffCols.has("assigned_store_ids")) {
+      secDb.exec(`
+        ALTER TABLE staff_invites RENAME TO staff_invites_legacy;
+        CREATE TABLE staff_invites (
+          email TEXT PRIMARY KEY,
+          owner_uid TEXT NOT NULL,
+          display_name TEXT NOT NULL,
+          role TEXT NOT NULL CHECK (role IN ('executive', 'employee')),
+          assigned_store_ids TEXT NOT NULL DEFAULT '[]',
+          password_hash TEXT NOT NULL,
+          created_at TEXT NOT NULL,
+          updated_at TEXT NOT NULL
+        );
+      `);
+      if (staffCols.has("email") && staffCols.has("owner_uid") && staffCols.has("password_hash")) {
+        const assignedExpr = staffCols.has("assigned_store_ids") ? "COALESCE(assigned_store_ids, '[]')" : "'[]'";
+        const pwExpr = staffCols.has("salt")
+          ? "CASE WHEN salt IS NOT NULL AND instr(password_hash, ':') = 0 THEN salt || ':' || password_hash ELSE password_hash END"
+          : "password_hash";
+        secDb.exec(`
+          INSERT OR IGNORE INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, password_hash, created_at, updated_at)
+          SELECT email,
+                 owner_uid,
+                 COALESCE(display_name, email),
+                 CASE WHEN role IN ('executive', 'employee') THEN role ELSE 'employee' END,
+                 ${assignedExpr},
+                 ${pwExpr},
+                 COALESCE(created_at, datetime('now')),
+                 COALESCE(updated_at, datetime('now'))
+          FROM staff_invites_legacy;
+        `);
+      }
+      secDb.exec(`DROP TABLE IF EXISTS staff_invites_legacy;`);
+    }
+
+    const updatedStaffCols = getTableColumns("staff_invites");
+    if (!updatedStaffCols.has("can_view_financial_breakdown")) {
+      secDb.exec(`ALTER TABLE staff_invites ADD COLUMN can_view_financial_breakdown INTEGER NOT NULL DEFAULT 1;`);
+    }
+    if (!updatedStaffCols.has("can_upload_logo")) {
+      secDb.exec(`ALTER TABLE staff_invites ADD COLUMN can_upload_logo INTEGER NOT NULL DEFAULT 1;`);
+    }
+
+    const subCols = getTableColumns("subscriptions");
+    if (!subCols.has("is_trial") || !subCols.has("has_subscribed")) {
+      secDb.exec(`
+        ALTER TABLE subscriptions RENAME TO subscriptions_legacy;
+        CREATE TABLE subscriptions (
+          uid TEXT PRIMARY KEY,
+          plan TEXT NOT NULL CHECK (plan IN ('Free', 'Basic', 'Pro')),
+          billing_cycle INTEGER NOT NULL,
+          amount_ugx INTEGER NOT NULL,
+          is_trial INTEGER NOT NULL DEFAULT 0,
+          has_subscribed INTEGER NOT NULL DEFAULT 0,
+          receipt_id TEXT NOT NULL,
+          activated_at TEXT NOT NULL
+        );
+      `);
+      if (subCols.has("uid")) {
+        const hasSubExpr = subCols.has("has_subscribed")
+          ? "COALESCE(has_subscribed, 0)"
+          : subCols.has("trial_used")
+            ? "COALESCE(trial_used, 1)"
+            : "1";
+        const isTrialExpr = subCols.has("is_trial") ? "COALESCE(is_trial, 0)" : "0";
+        secDb.exec(`
+          INSERT OR IGNORE INTO subscriptions (uid, plan, billing_cycle, amount_ugx, is_trial, has_subscribed, receipt_id, activated_at)
+          SELECT uid,
+                 CASE WHEN plan IN ('Free', 'Basic', 'Pro') THEN plan ELSE 'Free' END,
+                 CAST(COALESCE(billing_cycle, 1) AS INTEGER),
+                 CAST(COALESCE(amount_ugx, 0) AS INTEGER),
+                 ${isTrialExpr},
+                 ${hasSubExpr},
+                 COALESCE(receipt_id, 'SUB-LEGACY'),
+                 COALESCE(activated_at, datetime('now'))
+          FROM subscriptions_legacy;
+        `);
+      }
+      secDb.exec(`DROP TABLE IF EXISTS subscriptions_legacy;`);
+    }
+  });
+  migrate();
+}
+
+ensureSecuritySchema();
 
 // Security Master Key (never use hardcoded secret literals)
 const configuredKeyMaterial = (process.env.SECURITY_MASTER_KEY || process.env.OTP_ENCRYPTION_KEY || "").trim();
@@ -237,7 +361,12 @@ async function fetchCallerFirestoreUserDoc(idToken: string, uid: string): Promis
     const resp = await fetch(url, {
       headers: { Authorization: `Bearer ${idToken}` },
     });
-    if (!resp.ok) return null;
+    if (!resp.ok) {
+      if (resp.status !== 404) {
+        console.warn(`[Staff] Firestore user lookup failed (${resp.status}) for uid=${uid}`);
+      }
+      return null;
+    }
     const json = (await resp.json()) as { fields?: Record<string, any> };
     if (!json?.fields) return null;
     const decoded: Record<string, any> = {};
@@ -245,7 +374,8 @@ async function fetchCallerFirestoreUserDoc(idToken: string, uid: string): Promis
       decoded[k] = decodeFirestoreValue(v);
     }
     return decoded;
-  } catch {
+  } catch (err) {
+    console.warn("[Staff] Firestore user lookup error:", err);
     return null;
   }
 }
@@ -468,8 +598,12 @@ async function startServer() {
       }
 
       const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
-      if (!callerDoc || callerDoc.role !== "executive") {
+      const isRootAdmin = caller.email === "richielwondo434@gmail.com";
+      if (callerDoc && callerDoc.role === "employee") {
         return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+      if (!callerDoc && !isRootAdmin) {
+        return res.status(403).json({ error: "EXECUTIVE PROFILE NOT FOUND IN CLOUD YET. PLEASE TRY AGAIN." });
       }
 
       const email = String(req.body?.email || "").trim().toLowerCase();
@@ -478,6 +612,8 @@ async function startServer() {
       const assignedStoreIds = Array.isArray(req.body?.assignedStoreIds)
         ? req.body.assignedStoreIds.filter((s: any) => typeof s === "string" && s.length > 0).slice(0, 100)
         : [];
+      const canViewFinancialBreakdown = req.body?.canViewFinancialBreakdown === false ? 0 : 1;
+      const canUploadLogo = role === "executive" ? 1 : 0;
       const tempPassword = typeof req.body?.tempPassword === "string" ? req.body.tempPassword.trim() : "";
 
       if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 100) {
@@ -490,7 +626,10 @@ async function startServer() {
         return res.status(400).json({ error: "STAFF PASSWORD MUST BE 6 TO 128 CHARACTERS" });
       }
 
-      const ownerUid = typeof callerDoc.ownerId === "string" && callerDoc.ownerId ? callerDoc.ownerId : caller.uid;
+      const ownerUid =
+        typeof callerDoc?.ownerId === "string" && callerDoc.ownerId
+          ? callerDoc.ownerId
+          : caller.uid;
       const existing = secDb
         .prepare("SELECT owner_uid, password_hash FROM staff_invites WHERE email = ?")
         .get(email) as { owner_uid: string; password_hash: string } | undefined;
@@ -504,27 +643,36 @@ async function startServer() {
         const pwHash = hashSecret(tempPassword);
         secDb
           .prepare(
-            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(email) DO UPDATE SET
                display_name = excluded.display_name,
                role = excluded.role,
                assigned_store_ids = excluded.assigned_store_ids,
+               can_view_financial_breakdown = excluded.can_view_financial_breakdown,
+               can_upload_logo = excluded.can_upload_logo,
                password_hash = excluded.password_hash,
                updated_at = excluded.updated_at`
           )
-          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), pwHash, now, now);
+          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, pwHash, now, now);
       } else if (existing) {
         secDb
           .prepare(
             `UPDATE staff_invites
-             SET display_name = ?, role = ?, assigned_store_ids = ?, updated_at = ?
+             SET display_name = ?, role = ?, assigned_store_ids = ?, can_view_financial_breakdown = ?, can_upload_logo = ?, updated_at = ?
              WHERE email = ? AND owner_uid = ?`
           )
-          .run(displayName, role, JSON.stringify(assignedStoreIds), now, email, ownerUid);
+          .run(displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, now, email, ownerUid);
+      } else {
+        secDb
+          .prepare(
+            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
+          )
+          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, now, now);
       }
 
-      return res.json({ ok: true, email, hasTempPassword: Boolean(tempPassword || existing) });
+      return res.json({ ok: true, email, hasTempPassword: Boolean(tempPassword || existing?.password_hash) });
     } catch (error) {
       console.error("Staff Invite Error:", error);
       res.status(500).json({ error: "FAILED TO SAVE STAFF INVITE" });
@@ -538,13 +686,20 @@ async function startServer() {
         return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
       }
       const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
-      if (!callerDoc || callerDoc.role !== "executive") {
+      const isRootAdmin = caller.email === "richielwondo434@gmail.com";
+      if (callerDoc && callerDoc.role === "employee") {
+        return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+      if (!callerDoc && !isRootAdmin) {
         return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
       }
       const email = String(req.body?.email || "").trim().toLowerCase();
       if (!email) return res.status(400).json({ error: "EMAIL REQUIRED" });
 
-      const ownerUid = typeof callerDoc.ownerId === "string" && callerDoc.ownerId ? callerDoc.ownerId : caller.uid;
+      const ownerUid =
+        typeof callerDoc?.ownerId === "string" && callerDoc.ownerId
+          ? callerDoc.ownerId
+          : caller.uid;
       secDb.prepare("DELETE FROM staff_invites WHERE email = ? AND owner_uid = ?").run(email, ownerUid);
       return res.json({ ok: true });
     } catch (error) {
@@ -562,7 +717,7 @@ async function startServer() {
       }
 
       const invite = secDb
-        .prepare("SELECT email, owner_uid, display_name, role, assigned_store_ids, password_hash FROM staff_invites WHERE email = ?")
+        .prepare("SELECT email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash FROM staff_invites WHERE email = ?")
         .get(email) as
         | {
             email: string;
@@ -570,11 +725,23 @@ async function startServer() {
             display_name: string;
             role: string;
             assigned_store_ids: string;
+            can_view_financial_breakdown: number;
+            can_upload_logo: number;
             password_hash: string;
           }
         | undefined;
 
-      if (!invite || !verifySecretHash(password, invite.password_hash)) {
+      if (!invite) {
+        return res.status(401).json({ valid: false, error: "INVALID INVITE CREDENTIALS" });
+      }
+      if (!invite.password_hash) {
+        return res.status(401).json({
+          valid: false,
+          noTempPassword: true,
+          error: "NO TEMPORARY PASSWORD SET FOR THIS INVITE. USE CREATE ACCOUNT OR GOOGLE SIGN-IN.",
+        });
+      }
+      if (!verifySecretHash(password, invite.password_hash)) {
         return res.status(401).json({ valid: false, error: "INVALID INVITE CREDENTIALS" });
       }
 
@@ -593,6 +760,8 @@ async function startServer() {
         displayName: invite.display_name,
         role: invite.role,
         assignedStoreIds,
+        canViewFinancialBreakdown: invite.can_view_financial_breakdown !== 0,
+        canUploadLogo: invite.role === "executive",
       });
     } catch (error) {
       console.error("Verify Staff Invite Error:", error);
@@ -606,17 +775,27 @@ async function startServer() {
       if (!caller || !caller.email) {
         return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
       }
+      const peekOnly = Boolean(req.body?.peekOnly);
       const invite = secDb
-        .prepare("SELECT owner_uid, display_name, role, assigned_store_ids FROM staff_invites WHERE email = ?")
+        .prepare("SELECT owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo FROM staff_invites WHERE email = ?")
         .get(caller.email) as
-        | { owner_uid: string; display_name: string; role: string; assigned_store_ids: string }
+        | {
+            owner_uid: string;
+            display_name: string;
+            role: string;
+            assigned_store_ids: string;
+            can_view_financial_breakdown: number;
+            can_upload_logo: number;
+          }
         | undefined;
 
       if (!invite) {
         return res.json({ found: false });
       }
 
-      secDb.prepare("DELETE FROM staff_invites WHERE email = ?").run(caller.email);
+      if (!peekOnly) {
+        secDb.prepare("DELETE FROM staff_invites WHERE email = ?").run(caller.email);
+      }
       let assignedStoreIds: string[] = [];
       try {
         const parsed = JSON.parse(invite.assigned_store_ids);
@@ -631,6 +810,8 @@ async function startServer() {
         displayName: invite.display_name,
         role: invite.role,
         assignedStoreIds,
+        canViewFinancialBreakdown: invite.can_view_financial_breakdown !== 0,
+        canUploadLogo: invite.role === "executive",
       });
     } catch (error) {
       console.error("Consume Invite Error:", error);

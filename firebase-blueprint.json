@@ -149,6 +149,8 @@
         "displayName": { "type": "string" },
         "assignedStoreIds": { "type": "array", "items": { "type": "string" } },
         "ownerId": { "type": "string" },
+        "canViewFinancialBreakdown": { "type": "boolean" },
+        "canUploadLogo": { "type": "boolean" },
         "phone": { "type": "string" },
         "notificationsEnabled": { "type": "boolean" },
         "externalNotificationsEnabled": { "type": "boolean" },
