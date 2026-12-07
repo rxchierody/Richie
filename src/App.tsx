@@ -57,7 +57,8 @@ import {
   Save,
   Wifi,
   WifiOff,
-  Image as ImageIcon
+  Image as ImageIcon,
+  Copy
 } from 'lucide-react';
 import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -100,8 +101,9 @@ import {
   isValid
 } from 'date-fns';
 import { Product, Sale, Expense, ExpenseCategory, PaymentMethod, AlertRule, TriggeredAlert, AlertType, Restock, UserRole, Client, ClientTransaction, Store, UserProfile, Quotation, Invoice, DocumentItem, DailySalesGoal } from './types';
-import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES, getAdaptiveFigureSize } from './lib/utils';
+import { cn, formatCurrency, calculateMarkup, calculateMargin, round, EAST_AFRICAN_CURRENCIES } from './lib/utils';
 import { auth, db } from './firebase';
+import { AdaptiveFigure } from './components/AdaptiveFigure';
 import CsvStockImportModal from './components/CsvStockImportModal';
 import { CsvPreviewRow } from './lib/csvStockImport';
 import ProfitMarginHeatmap from './components/ProfitMarginHeatmap';
@@ -470,12 +472,15 @@ const StatCard = ({
           {Math.abs(trend).toFixed(0)}%
         </div>
       </div>
-      <div className="mt-3 min-w-0">
-        <p className={cn(
-          getAdaptiveFigureSize(value, 'stat'),
-          "font-bold tracking-tight tabular-nums leading-tight break-words",
-          highlight === "emerald" ? "text-emerald-500" : highlight === "rose" ? "text-rose-500" : "text-white"
-        )}>{value}</p>
+      <div className="mt-3 min-w-0 w-full">
+        <AdaptiveFigure
+          text={value}
+          variant="stat"
+          className={cn(
+            "font-bold tracking-tight",
+            highlight === "emerald" ? "text-emerald-500" : highlight === "rose" ? "text-rose-500" : "text-white"
+          )}
+        />
       </div>
     </div>
   );
@@ -824,6 +829,7 @@ export default function App() {
     const saved = safeStorage.get('rowina_history_filter', 'ALL');
     return saved === 'ACTIVITY' || saved === 'DOCUMENTS' ? saved : 'ALL';
   });
+  const [expandedHistorySections, setExpandedHistorySections] = useState<Record<string, boolean>>({});
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = safeStorage.get('rowina_theme', 'dark');
     return saved === 'light' ? 'light' : 'dark';
@@ -1018,6 +1024,9 @@ export default function App() {
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
   const [editingClient, setEditingClient] = useState<Client | null>(null);
   const [editingStaff, setEditingStaff] = useState<UserProfile | null>(null);
+  const [staffAssignedPasswords, setStaffAssignedPasswords] = useState<Record<string, string>>({});
+  const [revealedStaffPasswordEmails, setRevealedStaffPasswordEmails] = useState<Record<string, boolean>>({});
+  const [copiedStaffPasswordEmail, setCopiedStaffPasswordEmail] = useState<string>('');
   const [editingStore, setEditingStore] = useState<Store | null>(null);
   const [selectedClient, setSelectedClient] = useState<Client | null>(null);
   const [selectedProductId, setSelectedProductId] = useState<string>(() => safeStorage.get('rowina_selected_product_id', ''));
@@ -1326,7 +1335,7 @@ export default function App() {
         setConfirmModal({
           isOpen: true,
           title: 'INSTALL ON IOS',
-          message: 'To install Rowina Sales on your iPhone/iPad: tap the share button (square with arrow) in Safari and then select "Add to Home Screen".',
+          message: 'To install Rowina Audit on your iPhone/iPad: tap the share button (square with arrow) in Safari and then select "Add to Home Screen".',
           onConfirm: () => setConfirmModal(prev => ({ ...prev, isOpen: false }))
         });
       }
@@ -1465,6 +1474,7 @@ export default function App() {
             setAlerts([]);
             setTriggeredAlerts([]);
             setStaff([]);
+            setStaffAssignedPasswords({});
             setUserProfile(null);
             setOfflineSyncQueue([]);
           }
@@ -1533,10 +1543,6 @@ export default function App() {
               }
               if (Object.keys(backfillUpdates).length > 0) {
                 updateDoc(userDocRef, backfillUpdates).catch(err => console.warn("Failed to backfill user profile:", err));
-              }
-
-              if (effectiveRole === 'employee' && activeTab === 'portfolio' && data.canViewFinancialBreakdown === false) {
-                setActiveTab('store');
               }
             } else {
               if (creatingProfileForUidRef.current === currentUser.uid) {
@@ -1705,9 +1711,43 @@ export default function App() {
       setAlerts([]);
       setTriggeredAlerts([]);
       setStaff([]);
+      setStaffAssignedPasswords({});
       setUserProfile(null);
     }
   }, [isAuthReady, user]);
+
+  // Load executive-only assigned staff passwords when viewing or editing staff
+  useEffect(() => {
+    if (!user?.uid || userRole !== 'executive') {
+      setStaffAssignedPasswords({});
+      return;
+    }
+    if (activeTab !== 'staff' && !isStaffModalOpen) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+
+    let cancelled = false;
+    user.getIdToken()
+      .then(token =>
+        fetch('/api/staff/passwords', {
+          headers: { Authorization: `Bearer ${token}` }
+        })
+      )
+      .then(async res => {
+        if (!res.ok) return null;
+        return res.json();
+      })
+      .then(data => {
+        if (cancelled || !data || typeof data.passwords !== 'object' || !data.passwords) return;
+        setStaffAssignedPasswords(prev => ({ ...prev, ...data.passwords }));
+      })
+      .catch(() => {
+        // Ignore transient offline/fetch errors
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, userRole, activeTab, isStaffModalOpen]);
 
   // Mirror synced account collections (or local Guest workspace) continuously so refresh/restart never loses data
   useEffect(() => {
@@ -1758,15 +1798,7 @@ export default function App() {
   const accountOwnerId = userProfile?.ownerId || user?.uid || (isGuestMode ? 'guest' : '');
   const assignedStoreIdsKey = (userProfile?.assignedStoreIds || []).join(',');
   const isProfileLoaded = Boolean(userProfile);
-  const canAccessPeriodBreakdown = userRole === 'executive' || isGuestMode || userProfile?.canViewFinancialBreakdown !== false;
-  const isLimitedBreakdownView = userRole === 'employee' && !isGuestMode;
   const canManageBusinessLogo = userRole === 'executive' || isGuestMode;
-
-  useEffect(() => {
-    if (!canAccessPeriodBreakdown && isPortfolioBreakdownOpen) {
-      setIsPortfolioBreakdownOpen(false);
-    }
-  }, [canAccessPeriodBreakdown, isPortfolioBreakdownOpen]);
 
   // Sync custom business logo key when account changes
   useEffect(() => {
@@ -2311,7 +2343,7 @@ export default function App() {
   const handleExportFullBackup = () => {
     const exportedAt = new Date().toISOString();
     const backupPayload = {
-      app: 'Rowina Sales Tracker',
+      app: 'Rowina Audit',
       version: 1,
       exportedAt,
       account: {
@@ -2941,7 +2973,7 @@ export default function App() {
         // Send actual browser device notification if enabled
         if (userProfile?.externalNotificationsEnabled && "Notification" in window && Notification.permission === "granted") {
           try {
-            new Notification("Rowina Sales Surveillance", {
+            new Notification("Rowina Audit Surveillance", {
               body: alert.message,
               icon: "/favicon.ico"
             });
@@ -4332,7 +4364,7 @@ export default function App() {
       }
 
       const ownerUid = userProfile?.ownerId || user.uid;
-      const canViewFinancialBreakdown = selectedRole === 'executive' ? true : staffForm.canViewFinancialBreakdown !== false;
+      const canViewFinancialBreakdown = true;
       const canUploadLogo = selectedRole === 'executive';
 
       if (onlineNow) {
@@ -4379,6 +4411,13 @@ export default function App() {
         const inviteJson = await inviteResp.json().catch(() => ({}));
         if (!inviteResp.ok) {
           throw new Error(inviteJson?.error || "Failed to register staff invite on server.");
+        }
+        const savedPassword =
+          typeof inviteJson?.assignedPassword === 'string' && inviteJson.assignedPassword
+            ? inviteJson.assignedPassword
+            : trimmedTempPassword;
+        if (savedPassword) {
+          setStaffAssignedPasswords(prev => ({ ...prev, [trimmedEmail]: savedPassword }));
         }
       }
 
@@ -4658,6 +4697,14 @@ export default function App() {
             commitPromise: () => deleteDoc(doc(db, 'users', staffId)),
             onImmediateLocalUpdate: () => {
               setStaff(prev => prev.filter(s => s.id !== staffId));
+              if (targetStaff?.email) {
+                const emailKey = targetStaff.email.toLowerCase();
+                setStaffAssignedPasswords(prev => {
+                  const next = { ...prev };
+                  delete next[emailKey];
+                  return next;
+                });
+              }
             }
           });
           setConfirmModal(prev => ({ ...prev, isOpen: false }));
@@ -5575,7 +5622,14 @@ export default function App() {
                 <Download size={20} />
               </motion.button>
             )}
-            <h1 className="text-6xl sm:text-8xl rowina-title font-bold text-white tracking-tight">Rowina<br />Finance</h1>
+            <div className="flex flex-col items-center gap-4">
+              <img
+                src="/pwa-192x192.png"
+                alt="Rowina Audit Logo"
+                className="w-20 h-20 sm:w-24 sm:h-24 rounded-3xl object-cover border border-zinc-800 shadow-2xl"
+              />
+              <h1 className="text-5xl sm:text-7xl rowina-title font-bold text-white tracking-tight">Rowina<br />Audit</h1>
+            </div>
             <p className="rowina-mono text-zinc-500 text-xs tracking-[0.4em] uppercase font-bold">Secure Core v2.0</p>
           </div>
           
@@ -5614,7 +5668,7 @@ export default function App() {
                     <p className="text-zinc-500 text-sm">
                       {isForgotPassword 
                         ? "We'll send you a recovery link." 
-                        : (authMode === 'login' ? 'Welcome back. Provide credentials below.' : 'Create your account to access Rowina Finance.')}
+                        : (authMode === 'login' ? 'Welcome back. Provide credentials below.' : 'Create your account to access Rowina Audit.')}
                     </p>
                   </div>
                   
@@ -5912,7 +5966,7 @@ export default function App() {
         >
           <img src="/pwa-192x192.png" alt="" className="w-6 h-6 rounded-lg object-cover" />
           <Download size={18} />
-          INSTALL ROWINA SALES
+          INSTALL ROWINA AUDIT
         </motion.button>
       )}
 
@@ -5920,15 +5974,16 @@ export default function App() {
       <header className="mb-12">
         <div className="flex justify-between items-start gap-4 mb-4">
           <div className="flex items-center gap-3 sm:gap-4">
-            {businessLogo && (
-              <img
-                src={businessLogo}
-                alt="Business Logo"
-                referrerPolicy="no-referrer"
-                className="w-12 h-12 sm:w-16 sm:h-16 rounded-2xl object-contain bg-white/5 border border-zinc-800 p-1.5 shrink-0 shadow-lg"
-              />
-            )}
-            <h1 className="text-4xl sm:text-6xl rowina-title font-bold">Rowina<br />Sales</h1>
+            <img
+              src={businessLogo || '/pwa-192x192.png'}
+              alt={businessLogo ? 'Business Logo' : 'Rowina Audit Logo'}
+              referrerPolicy="no-referrer"
+              className={cn(
+                "w-12 h-12 sm:w-16 sm:h-16 rounded-2xl border border-zinc-800 shrink-0 shadow-lg",
+                businessLogo ? "object-contain bg-white/5 p-1.5" : "object-cover"
+              )}
+            />
+            <h1 className="text-4xl sm:text-6xl rowina-title font-bold">Rowina<br />Audit</h1>
           </div>
           <div className="flex flex-wrap gap-2 sm:gap-3 items-start justify-end">
             <div className="flex flex-col gap-2">
@@ -6127,7 +6182,7 @@ export default function App() {
                     return;
                   } else {
                     try {
-                      new Notification("Rowina Sales", {
+                      new Notification("Rowina Audit", {
                         body: "WhatsApp-style device alerts successfully synchronized!",
                         icon: "/favicon.ico"
                       });
@@ -6183,7 +6238,6 @@ export default function App() {
             return tab.id !== 'staff' && tab.id !== 'subscription';
           }
           if (userRole === 'executive') return true;
-          if (tab.id === 'portfolio' && !canAccessPeriodBreakdown) return false;
           return tab.id !== 'alerts' && tab.id !== 'staff' && tab.id !== 'stores' && tab.id !== 'subscription';
         }).map((tab) => (
           <button
@@ -6338,8 +6392,12 @@ export default function App() {
                         {Math.abs(stats.trends.margin).toFixed(1)}%
                       </div>
                     </div>
-                    <div className="mt-3 min-w-0">
-                      <p className="text-2xl sm:text-3xl lg:text-[28px] font-bold tracking-tight tabular-nums leading-tight text-white">{stats.current.margin.toFixed(1)}%</p>
+                    <div className="mt-3 min-w-0 w-full">
+                      <AdaptiveFigure
+                        text={`${stats.current.margin.toFixed(1)}%`}
+                        variant="stat"
+                        className="font-bold tracking-tight text-white"
+                      />
                     </div>
                   </div>
                 </>
@@ -6462,24 +6520,26 @@ export default function App() {
                     </div>
 
                     <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 pt-1">
-                      <div>
-                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Today&apos;s Sales</p>
-                        <p className="text-sm sm:text-base font-bold text-white mt-0.5">{f(todayRevenue)}</p>
+                      <div className="min-w-0">
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Today&apos;s Sales</p>
+                        <AdaptiveFigure text={f(todayRevenue)} variant="sub" className="text-white mt-0.5" />
                       </div>
-                      <div>
-                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Target</p>
-                        <p className="text-sm sm:text-base font-bold text-white mt-0.5">{hasGoal ? f(goalValue) : '—'}</p>
+                      <div className="min-w-0">
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Target</p>
+                        <AdaptiveFigure text={hasGoal ? f(goalValue) : '—'} variant="sub" className="text-white mt-0.5" />
                       </div>
-                      <div className="col-span-2 sm:col-span-1">
-                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">
+                      <div className="col-span-2 sm:col-span-1 min-w-0">
+                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">
                           {isGoalMet ? 'Exceeded By' : 'Remaining'}
                         </p>
-                        <p className={cn(
-                          "text-sm sm:text-base font-bold mt-0.5",
-                          !hasGoal ? "text-zinc-500" : isGoalMet ? "text-emerald-500" : "text-white"
-                        )}>
-                          {!hasGoal ? '—' : isGoalMet ? `+${f(exceeded)}` : f(remaining)}
-                        </p>
+                        <AdaptiveFigure
+                          text={!hasGoal ? '—' : isGoalMet ? `+${f(exceeded)}` : f(remaining)}
+                          variant="sub"
+                          className={cn(
+                            "mt-0.5",
+                            !hasGoal ? "text-zinc-500" : isGoalMet ? "text-emerald-500" : "text-white"
+                          )}
+                        />
                       </div>
                     </div>
                   </div>
@@ -6526,7 +6586,7 @@ export default function App() {
             })()}
 
             {/* Period Breakdown Card (opens like Store item cards) */}
-            {canAccessPeriodBreakdown && (() => {
+            {(() => {
               const periodLabel = timePeriod === 'daily'
                 ? 'TODAY'
                 : timePeriod === 'weekly'
@@ -6553,18 +6613,12 @@ export default function App() {
                     <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
                       {periodLabel} • {salesCount} {salesCount === 1 ? 'SALE' : 'SALES'} • {expensesCount} {expensesCount === 1 ? 'EXPENSE' : 'EXPENSES'}
                     </p>
-                    {isLimitedBreakdownView ? (
-                      <p className="rowina-mono text-[9px] mt-2 uppercase text-rowina-blue">
-                        LIMITED ACCESS • PROFIT &amp; COGS RESTRICTED
-                      </p>
-                    ) : (
-                      <p className={cn(
-                        "rowina-mono text-[9px] mt-2 uppercase",
-                        stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
-                      )}>
-                        NET PROFIT: {f(stats.current.netProfit)} ({stats.current.margin.toFixed(1)}% MARGIN)
-                      </p>
-                    )}
+                    <p className={cn(
+                      "rowina-mono text-[9px] mt-2 uppercase",
+                      stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                    )}>
+                      NET PROFIT: {f(stats.current.netProfit)} ({stats.current.margin.toFixed(1)}% MARGIN)
+                    </p>
                   </div>
                   <div className="text-right flex items-center gap-3">
                     <div>
@@ -6698,60 +6752,42 @@ export default function App() {
                       <div>
                         <h2 className="text-2xl sm:text-4xl font-bold rowina-title mb-2">Financial Breakdown</h2>
                         <p className="rowina-mono text-[10px] sm:text-xs text-zinc-500 uppercase tracking-widest">
-                          {periodLabel} • {paymentLabel}{isLimitedBreakdownView ? ' • LIMITED ACCESS' : ''}
+                          {periodLabel} • {paymentLabel}
                         </p>
                       </div>
-                      {isLimitedBreakdownView ? (
-                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end min-w-0">
-                          <div className="min-w-0">
-                            <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Period Revenue</p>
-                            <p className={cn(getAdaptiveFigureSize(f(stats.current.revenue), 'breakdown'), "font-bold leading-tight tabular-nums text-rowina-blue")}>
-                              {f(stats.current.revenue)}
-                            </p>
-                          </div>
-                          <div className="pl-4 border-l border-zinc-800 text-right shrink-0">
-                            <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Expenses</p>
-                            <p className="text-xs font-bold rowina-mono tabular-nums text-white">
-                              {f(stats.current.totalExpenses)}
-                            </p>
-                          </div>
-                        </div>
-                      ) : (
-                        <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end min-w-0">
-                          <div className="min-w-0">
-                            <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Net Profit</p>
-                            <p className={cn(
-                              getAdaptiveFigureSize(f(stats.current.netProfit), 'breakdown'),
-                              "font-bold leading-tight tabular-nums",
+                      <div className="bg-rowina-gray/60 px-4 py-3 rounded-2xl border border-zinc-800/80 flex items-center gap-4 self-stretch sm:self-auto justify-between sm:justify-end min-w-0 max-w-full overflow-hidden">
+                        <div className="min-w-0 flex-1 sm:flex-initial">
+                          <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider truncate">Net Profit</p>
+                          <AdaptiveFigure
+                            text={f(stats.current.netProfit)}
+                            variant="breakdown"
+                            className={cn(
+                              "font-bold",
                               stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
-                            )}>
-                              {f(stats.current.netProfit)}
-                            </p>
-                          </div>
-                          <div className="pl-4 border-l border-zinc-800 text-right shrink-0">
-                            <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
-                            <p className={cn(
-                              "text-xs font-bold rowina-mono tabular-nums",
-                              stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
-                            )}>
-                              {stats.current.margin.toFixed(1)}%
-                            </p>
-                          </div>
+                            )}
+                          />
                         </div>
-                      )}
+                        <div className="pl-4 border-l border-zinc-800 text-right shrink-0">
+                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">Margin</p>
+                          <p className={cn(
+                            "text-xs font-bold rowina-mono tabular-nums whitespace-nowrap",
+                            stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
+                          )}>
+                            {stats.current.margin.toFixed(1)}%
+                          </p>
+                        </div>
+                      </div>
                     </div>
 
-                    {/* Detailed Breakdown Grid: Total Revenue, Total Expenses (+ Net Profit for Executive/Guest) */}
-                    <div className={cn("grid grid-cols-1 gap-4", isLimitedBreakdownView ? "lg:grid-cols-2" : "lg:grid-cols-3")}>
+                    {/* Detailed Breakdown Grid: Total Revenue, Total Expenses, Net Profit */}
+                    <div className="grid grid-cols-1 lg:grid-cols-3 gap-4">
                       {/* Total Revenue */}
                       <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5 min-w-0 overflow-hidden">
                         <div className="space-y-5">
                           <div className="flex items-start justify-between gap-2 min-w-0">
                             <div className="min-w-0 flex-1">
-                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Revenue</p>
-                              <p className={cn(getAdaptiveFigureSize(f(stats.current.revenue), 'breakdown'), "font-bold text-rowina-blue mt-1 tabular-nums leading-tight break-words")}>
-                                {f(stats.current.revenue)}
-                              </p>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Total Revenue</p>
+                              <AdaptiveFigure text={f(stats.current.revenue)} variant="breakdown" className="font-bold text-rowina-blue mt-1" />
                             </div>
                             <span className={cn(
                               "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
@@ -6765,27 +6801,25 @@ export default function App() {
                           </div>
 
                           <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Gross Sales</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(b.grossSales)}</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Gross Sales</p>
+                              <AdaptiveFigure text={f(b.grossSales)} variant="sub" className="text-white mt-0.5" />
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Discounts</p>
-                              <p className="text-sm font-bold text-rose-500 mt-0.5">
-                                {b.totalDiscounts > 0 ? `-${f(b.totalDiscounts)}` : f(0)}
-                              </p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Discounts</p>
+                              <AdaptiveFigure text={b.totalDiscounts > 0 ? `-${f(b.totalDiscounts)}` : f(0)} variant="sub" className="text-rose-500 mt-0.5" />
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Sales Count</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Sales Count</p>
                               <p className="text-sm font-bold text-white mt-0.5">{b.salesCount}</p>
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Units Sold</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Units Sold</p>
                               <p className="text-sm font-bold text-white mt-0.5">{b.unitsSold}</p>
                             </div>
-                            <div className="col-span-2">
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Avg Sale Value</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(b.avgSaleValue)}</p>
+                            <div className="col-span-2 min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Avg Sale Value</p>
+                              <AdaptiveFigure text={f(b.avgSaleValue)} variant="sub" className="text-white mt-0.5" />
                             </div>
                           </div>
                         </div>
@@ -6801,7 +6835,7 @@ export default function App() {
                                   <span className="rowina-mono text-[10px] text-zinc-400 uppercase truncate pr-2">
                                     {item.method} ({item.count})
                                   </span>
-                                  <span className="font-bold text-white shrink-0">{f(item.total)}</span>
+                                  <span className="font-bold text-white shrink-0 whitespace-nowrap">{f(item.total)}</span>
                                 </div>
                               ))}
                             </div>
@@ -6814,10 +6848,8 @@ export default function App() {
                         <div className="space-y-5">
                           <div className="flex items-start justify-between gap-2 min-w-0">
                             <div className="min-w-0 flex-1">
-                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Total Expenses</p>
-                              <p className={cn(getAdaptiveFigureSize(f(stats.current.totalExpenses), 'breakdown'), "font-bold text-white mt-1 tabular-nums leading-tight break-words")}>
-                                {f(stats.current.totalExpenses)}
-                              </p>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Total Expenses</p>
+                              <AdaptiveFigure text={f(stats.current.totalExpenses)} variant="breakdown" className="font-bold text-white mt-1" />
                             </div>
                             <span className={cn(
                               "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
@@ -6831,35 +6863,26 @@ export default function App() {
                           </div>
 
                           <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Operating Exp</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(stats.current.totalExpenses)}</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Operating Exp</p>
+                              <AdaptiveFigure text={f(stats.current.totalExpenses)} variant="sub" className="text-white mt-0.5" />
                             </div>
-                            {!isLimitedBreakdownView ? (
-                              <div>
-                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Cost of Goods</p>
-                                <p className="text-sm font-bold text-white mt-0.5">{f(b.cogs)}</p>
-                              </div>
-                            ) : (
-                              <div>
-                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Exp % of Rev</p>
-                                <p className="text-sm font-bold text-white mt-0.5">{expenseRatio.toFixed(1)}%</p>
-                              </div>
-                            )}
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Expense Entries</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Cost of Goods</p>
+                              <AdaptiveFigure text={f(b.cogs)} variant="sub" className="text-white mt-0.5" />
+                            </div>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Expense Entries</p>
                               <p className="text-sm font-bold text-white mt-0.5">{b.expensesCount}</p>
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Avg Expense</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(b.avgExpenseValue)}</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Avg Expense</p>
+                              <AdaptiveFigure text={f(b.avgExpenseValue)} variant="sub" className="text-white mt-0.5" />
                             </div>
-                            {!isLimitedBreakdownView && (
-                              <div className="col-span-2">
-                                <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Total Cost Outflow (COGS + Exp)</p>
-                                <p className="text-sm font-bold text-white mt-0.5">{f(b.totalOutflow)}</p>
-                              </div>
-                            )}
+                            <div className="col-span-2 min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Total Cost Outflow (COGS + Exp)</p>
+                              <AdaptiveFigure text={f(b.totalOutflow)} variant="sub" className="text-white mt-0.5" />
+                            </div>
                           </div>
                         </div>
 
@@ -6874,7 +6897,7 @@ export default function App() {
                                   <span className="rowina-mono text-[10px] text-zinc-400 uppercase truncate pr-2">
                                     {item.category} ({item.count})
                                   </span>
-                                  <span className="font-bold text-white shrink-0">{f(item.total)}</span>
+                                  <span className="font-bold text-white shrink-0 whitespace-nowrap">{f(item.total)}</span>
                                 </div>
                               ))}
                             </div>
@@ -6882,20 +6905,20 @@ export default function App() {
                         </div>
                       </div>
 
-                      {/* Net Profit (Executive / Guest Only) */}
-                      {!isLimitedBreakdownView && (
+                      {/* Net Profit */}
                       <div className="bg-rowina-gray p-6 rounded-3xl border border-zinc-800 flex flex-col justify-between space-y-5 min-w-0 overflow-hidden">
                         <div className="space-y-5">
                           <div className="flex items-start justify-between gap-2 min-w-0">
                             <div className="min-w-0 flex-1">
-                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Net Profit</p>
-                              <p className={cn(
-                                getAdaptiveFigureSize(f(stats.current.netProfit), 'breakdown'),
-                                "font-bold mt-1 tabular-nums leading-tight break-words",
-                                stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
-                              )}>
-                                {f(stats.current.netProfit)}
-                              </p>
+                              <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Net Profit</p>
+                              <AdaptiveFigure
+                                text={f(stats.current.netProfit)}
+                                variant="breakdown"
+                                className={cn(
+                                  "font-bold mt-1",
+                                  stats.current.netProfit >= 0 ? "text-emerald-500" : "text-rose-500"
+                                )}
+                              />
                             </div>
                             <span className={cn(
                               "flex items-center gap-1 rowina-mono text-[10px] font-bold px-2.5 py-1 rounded-full border shrink-0",
@@ -6909,12 +6932,12 @@ export default function App() {
                           </div>
 
                           <div className="grid grid-cols-2 gap-3 pt-4 border-t border-zinc-800/80">
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Gross Profit</p>
-                              <p className="text-sm font-bold text-white mt-0.5">{f(stats.current.grossProfit)}</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Gross Profit</p>
+                              <AdaptiveFigure text={f(stats.current.grossProfit)} variant="sub" className="text-white mt-0.5" />
                             </div>
-                            <div>
-                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase">Profit Margin</p>
+                            <div className="min-w-0">
+                              <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">Profit Margin</p>
                               <p className={cn(
                                 "text-sm font-bold mt-0.5",
                                 stats.current.margin >= 0 ? "text-emerald-500" : "text-rose-500"
@@ -6960,17 +6983,7 @@ export default function App() {
                           </div>
                         </div>
                       </div>
-                      )}
                     </div>
-
-                    {isLimitedBreakdownView && (
-                      <div className="bg-rowina-gray/60 border border-zinc-800/80 p-4 rounded-2xl flex items-center gap-3">
-                        <Lock size={15} className="text-rowina-blue shrink-0" />
-                        <p className="rowina-mono text-[10px] text-zinc-400 uppercase tracking-wider">
-                          Executive clearance required: Net Profit, Gross Profit, Profit Margin, and Cost of Goods Sold (COGS) are restricted in employee limited access.
-                        </p>
-                      </div>
-                    )}
                   </div>
                 );
               })()
@@ -7193,10 +7206,10 @@ export default function App() {
                         </div>
                         <div className="flex items-center gap-4 text-left sm:text-right self-stretch sm:self-auto justify-between sm:justify-end flex-wrap">
                           {userRole === 'executive' && (
-                            <div className="flex items-center gap-3 bg-rowina-gray/60 p-2.5 sm:px-4 sm:py-3 rounded-2xl border border-zinc-800/80">
-                              <div className="min-w-0">
-                                <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider">Total Profit</p>
-                                <p className={cn(getAdaptiveFigureSize(f(totalProfit), 'breakdown'), "font-bold text-emerald-500 tabular-nums leading-tight break-words")}>{f(totalProfit)}</p>
+                            <div className="flex items-center gap-3 bg-rowina-gray/60 p-2.5 sm:px-4 sm:py-3 rounded-2xl border border-zinc-800/80 max-w-full overflow-hidden">
+                              <div className="min-w-0 flex-1 sm:flex-initial">
+                                <p className="rowina-mono text-[9px] text-zinc-500 mb-0.5 uppercase tracking-wider truncate">Total Profit</p>
+                                <AdaptiveFigure text={f(totalProfit)} variant="breakdown" className="font-bold text-emerald-500" />
                               </div>
 
                               {/* Profit Margin Sparkline */}
@@ -7271,19 +7284,19 @@ export default function App() {
                       </div>
 
                       <div className={cn("grid gap-4", userRole === 'executive' ? "grid-cols-1 sm:grid-cols-3" : "grid-cols-1 sm:grid-cols-2")}>
-                        <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800">
-                          <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase">Stock</p>
-                          <p className="text-lg sm:text-xl font-bold text-white break-all">{product.stockQuantity} {product.unit}</p>
+                        <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden">
+                          <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase truncate">Stock</p>
+                          <AdaptiveFigure text={`${product.stockQuantity} ${product.unit}`} variant="compact" className="font-bold text-white" />
                         </div>
                         {userRole === 'executive' && (
-                          <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800">
-                            <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase">Buying Price</p>
-                            <p className="text-lg sm:text-xl font-bold text-white break-all">{f(product.buyingPrice)}</p>
+                          <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden">
+                            <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase truncate">Buying Price</p>
+                            <AdaptiveFigure text={f(product.buyingPrice)} variant="compact" className="font-bold text-white" />
                           </div>
                         )}
-                        <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800">
-                          <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase">Selling Price</p>
-                          <p className="text-lg sm:text-xl font-bold text-rowina-blue break-all">{f(product.sellingPrice)}</p>
+                        <div className="bg-rowina-gray p-4 sm:p-6 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden">
+                          <p className="rowina-mono text-[10px] text-zinc-500 mb-2 uppercase truncate">Selling Price</p>
+                          <AdaptiveFigure text={f(product.sellingPrice)} variant="compact" className="font-bold text-rowina-blue" />
                         </div>
                       </div>
 
@@ -7909,347 +7922,466 @@ export default function App() {
 
                   {/* Summary Cards */}
                   <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
-                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Sales ({daySales.length})</p>
-                      <p className="text-xl font-bold text-rowina-blue mt-1">{f(dayRevenue)}</p>
+                    <div className="bg-rowina-gray p-4 sm:p-5 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden flex flex-col justify-between">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Sales ({daySales.length})</p>
+                      <AdaptiveFigure text={f(dayRevenue)} variant="history" className="font-bold text-rowina-blue mt-1" />
                     </div>
-                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
-                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Expenses ({dayExpenses.length})</p>
-                      <p className="text-xl font-bold text-white mt-1">{f(dayExpenseTotal)}</p>
+                    <div className="bg-rowina-gray p-4 sm:p-5 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden flex flex-col justify-between">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Expenses ({dayExpenses.length})</p>
+                      <AdaptiveFigure text={f(dayExpenseTotal)} variant="history" className="font-bold text-white mt-1" />
                     </div>
-                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
-                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Restocks ({dayRestocks.length})</p>
-                      <p className="text-xl font-bold text-emerald-500 mt-1">{f(dayRestockCost)}</p>
+                    <div className="bg-rowina-gray p-4 sm:p-5 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden flex flex-col justify-between">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Restocks ({dayRestocks.length})</p>
+                      <AdaptiveFigure text={f(dayRestockCost)} variant="history" className="font-bold text-emerald-500 mt-1" />
                     </div>
-                    <div className="bg-rowina-gray p-5 rounded-3xl border border-zinc-800">
-                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest">Documents</p>
-                      <p className="text-xl font-bold text-white mt-1">{totalDocumentsCount}</p>
+                    <div className="bg-rowina-gray p-4 sm:p-5 rounded-3xl border border-zinc-800 min-w-0 overflow-hidden flex flex-col justify-between">
+                      <p className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-widest truncate">Documents</p>
+                      <AdaptiveFigure text={String(totalDocumentsCount)} variant="history" className="font-bold text-white mt-1" />
                     </div>
                   </div>
 
-                  {/* Recent Activity for the Day */}
-                  {historyFilter !== 'DOCUMENTS' && (
-                    <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl space-y-4">
-                      <div className="flex justify-between items-center">
-                        <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
-                          Recent Activity for the Day
-                        </h3>
-                        <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
-                          {activityEntriesCount} {activityEntriesCount === 1 ? 'ENTRY' : 'ENTRIES'}
-                        </span>
-                      </div>
+                  {/* Recent Activity for the Day (capped at 10 by default) */}
+                  {historyFilter !== 'DOCUMENTS' && (() => {
+                    const HISTORY_ACTIVITY_LIMIT = 10;
+                    const activityExpandKey = `${activeHistoryDate}:ACTIVITY`;
+                    const isActivityExpanded = Boolean(expandedHistorySections[activityExpandKey]);
+                    type HistoryActivityEntry =
+                      | { kind: 'sale'; item: Sale }
+                      | { kind: 'expense'; item: Expense }
+                      | { kind: 'restock'; item: Restock }
+                      | { kind: 'clientTx'; item: ClientTransaction };
 
-                      {activityEntriesCount === 0 ? (
-                        <EmptyState
-                          icon={Activity}
-                          title="No Activity Recorded"
-                          description={`No sales, expenses, restocks, or ledger entries were recorded on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
-                          actionLabel={latestSaleDate && latestSaleDate !== activeHistoryDate ? `VIEW LATEST SALE (${safeFormatDate(latestSaleDate, 'MMM dd').toUpperCase()})` : undefined}
-                          onAction={latestSaleDate && latestSaleDate !== activeHistoryDate ? () => setHistoryDate(latestSaleDate) : undefined}
-                        />
-                      ) : (
-                        <div className="divide-y divide-zinc-800/60">
-                          {daySales.map(sale => {
-                            const product = products.find(p => p.id === sale.productId);
-                            return (
-                              <div key={`sale-${sale.id}`} className="flex justify-between items-center py-4">
-                                <div className="flex items-center gap-4 min-w-0">
-                                  <div className="p-2 rounded-lg bg-rowina-blue/10 text-rowina-blue shrink-0">
-                                    <ShoppingCart size={16} />
-                                  </div>
-                                  <div className="min-w-0">
-                                    <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
-                                    <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
-                                      SALE • QTY: {sale.quantity} • {sale.paymentMethod}
-                                      {sale.discount > 0 ? ` • DISC: ${f(sale.discount)}` : ''}
-                                    </p>
-                                  </div>
-                                </div>
-                                <p className="font-bold text-rowina-blue shrink-0 ml-3">
-                                  +{f(sale.quantity * sale.sellingPrice - sale.discount)}
-                                </p>
-                              </div>
-                            );
-                          })}
+                    const allActivityEntries: HistoryActivityEntry[] = [
+                      ...[...daySales].reverse().map(item => ({ kind: 'sale' as const, item })),
+                      ...[...dayExpenses].reverse().map(item => ({ kind: 'expense' as const, item })),
+                      ...[...dayRestocks].reverse().map(item => ({ kind: 'restock' as const, item })),
+                      ...[...dayClientTxs].reverse().map(item => ({ kind: 'clientTx' as const, item })),
+                    ];
+                    const visibleActivityEntries = isActivityExpanded
+                      ? allActivityEntries
+                      : allActivityEntries.slice(0, HISTORY_ACTIVITY_LIMIT);
+                    const hiddenActivityCount = allActivityEntries.length - visibleActivityEntries.length;
 
-                          {dayExpenses.map(exp => (
-                            <div key={`exp-${exp.id}`} className="flex justify-between items-center py-4">
-                              <div className="flex items-center gap-4 min-w-0">
-                                <div className="p-2 rounded-lg bg-zinc-800 text-zinc-400 shrink-0">
-                                  <ReceiptIndianRupee size={16} />
-                                </div>
-                                <div className="min-w-0">
-                                  <p className="text-sm font-bold text-white truncate">{exp.description}</p>
-                                  <p className="rowina-mono text-[9px] text-zinc-500 uppercase">EXPENSE • {exp.category}</p>
-                                </div>
-                              </div>
-                              <p className="font-bold text-rose-500 shrink-0 ml-3">-{f(exp.amount)}</p>
-                            </div>
-                          ))}
-
-                          {dayRestocks.map(restock => {
-                            const product = products.find(p => p.id === restock.productId);
-                            return (
-                              <div key={`restock-${restock.id}`} className="flex justify-between items-center py-4">
-                                <div className="flex items-center gap-4 min-w-0">
-                                  <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-500 shrink-0">
-                                    <Package size={16} />
-                                  </div>
-                                  <div className="min-w-0">
-                                    <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
-                                    <p className="rowina-mono text-[9px] text-emerald-500/80 uppercase">
-                                      RESTOCK • +{restock.quantity} {product?.unit || 'units'} ({f(restock.unitCost)}/ea)
-                                    </p>
-                                  </div>
-                                </div>
-                                <p className="font-bold text-emerald-500 shrink-0 ml-3">
-                                  {f(restock.quantity * restock.unitCost)}
-                                </p>
-                              </div>
-                            );
-                          })}
-
-                          {dayClientTxs.map(tx => {
-                            const client = clients.find(c => c.id === tx.clientId);
-                            return (
-                              <div key={`tx-${tx.id}`} className="flex justify-between items-center py-4">
-                                <div className="flex items-center gap-4 min-w-0">
-                                  <div className={cn(
-                                    "p-2 rounded-lg shrink-0",
-                                    tx.type === 'PAYMENT' ? "bg-emerald-500/10 text-emerald-500" : "bg-rose-500/10 text-rose-500"
-                                  )}>
-                                    <Users size={16} />
-                                  </div>
-                                  <div className="min-w-0">
-                                    <p className="text-sm font-bold text-white truncate">
-                                      {client?.name || 'Client'} — {tx.description}
-                                    </p>
-                                    <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
-                                      CLIENT {tx.type}
-                                    </p>
-                                  </div>
-                                </div>
-                                <p className={cn(
-                                  "font-bold shrink-0 ml-3",
-                                  tx.type === 'PAYMENT' ? "text-emerald-500" : "text-rose-500"
-                                )}>
-                                  {tx.type === 'PAYMENT' ? '+' : '-'}{f(tx.amount)}
-                                </p>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Documents of the Day */}
-                  {historyFilter !== 'ACTIVITY' && (
-                    <div className="space-y-4">
-                      <div className="flex justify-between items-center">
-                        <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
-                          Documents of the Day
-                        </h3>
-                        <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
-                          {daySales.length} RECEIPTS • {dayInvoices.length} INVOICES • {dayQuotations.length} QUOTES
-                        </span>
-                      </div>
-
-                      {totalDocumentsCount === 0 ? (
-                        <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl">
-                          <EmptyState
-                            icon={FileText}
-                            title="No Documents for This Day"
-                            description={`No receipts, invoices, or quotations were issued on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
-                          />
-                        </div>
-                      ) : (
-                        <div className="grid grid-cols-1 gap-4">
-                          {daySales.map(sale => {
-                            const product = products.find(p => p.id === sale.productId);
-                            const customerLabel = getReceiptCustomerLabel(sale);
-                            const customerId = getReceiptCustomerId(sale);
-                            const receiptNo = getReceiptNumber(sale);
-                            return (
-                              <div
-                                key={`doc-rec-${sale.id}`}
-                                onClick={() => setSelectedHistoryReceiptId(sale.id)}
-                                className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center cursor-pointer hover:border-rowina-blue/50 transition-all group"
+                    return (
+                      <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl space-y-4">
+                        <div className="flex flex-wrap justify-between items-center gap-2">
+                          <div className="flex items-center gap-2">
+                            <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
+                              Recent Activity for the Day
+                            </h3>
+                            {activityEntriesCount > HISTORY_ACTIVITY_LIMIT && (
+                              <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 rowina-mono text-[9px] font-bold">
+                                {visibleActivityEntries.length} OF {activityEntriesCount}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                              {activityEntriesCount} {activityEntriesCount === 1 ? 'ENTRY' : 'ENTRIES'}
+                            </span>
+                            {activityEntriesCount > HISTORY_ACTIVITY_LIMIT && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedHistorySections(prev => ({
+                                  ...prev,
+                                  [activityExpandKey]: !prev[activityExpandKey]
+                                }))}
+                                className="rowina-mono text-[9px] font-bold uppercase tracking-widest text-rowina-blue hover:underline cursor-pointer"
                               >
-                                <div className="min-w-0 pr-4">
-                                  <div className="flex flex-wrap items-center gap-2 mb-1">
-                                    <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
-                                      RECEIPT
-                                    </span>
-                                    <span className="rowina-mono text-[8px] text-zinc-400 uppercase">{receiptNo}</span>
-                                    <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                      {safeFormatDate(sale.date, 'MMM dd, yyyy')}
+                                {isActivityExpanded ? `SHOW ONLY ${HISTORY_ACTIVITY_LIMIT}` : `SHOW ALL ${activityEntriesCount}`}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+
+                        {activityEntriesCount === 0 ? (
+                          <EmptyState
+                            icon={Activity}
+                            title="No Activity Recorded"
+                            description={`No sales, expenses, restocks, or ledger entries were recorded on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
+                            actionLabel={latestSaleDate && latestSaleDate !== activeHistoryDate ? `VIEW LATEST SALE (${safeFormatDate(latestSaleDate, 'MMM dd').toUpperCase()})` : undefined}
+                            onAction={latestSaleDate && latestSaleDate !== activeHistoryDate ? () => setHistoryDate(latestSaleDate) : undefined}
+                          />
+                        ) : (
+                          <>
+                            <div className="divide-y divide-zinc-800/60">
+                              {visibleActivityEntries.map(entry => {
+                                if (entry.kind === 'sale') {
+                                  const sale = entry.item;
+                                  const product = products.find(p => p.id === sale.productId);
+                                  return (
+                                    <div key={`sale-${sale.id}`} className="flex justify-between items-center py-4">
+                                      <div className="flex items-center gap-4 min-w-0">
+                                        <div className="p-2 rounded-lg bg-rowina-blue/10 text-rowina-blue shrink-0">
+                                          <ShoppingCart size={16} />
+                                        </div>
+                                        <div className="min-w-0">
+                                          <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
+                                          <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                                            SALE • QTY: {sale.quantity} • {sale.paymentMethod}
+                                            {sale.discount > 0 ? ` • DISC: ${f(sale.discount)}` : ''}
+                                          </p>
+                                        </div>
+                                      </div>
+                                      <p className="font-bold text-rowina-blue shrink-0 ml-3 whitespace-nowrap">
+                                        +{f(sale.quantity * sale.sellingPrice - sale.discount)}
+                                      </p>
+                                    </div>
+                                  );
+                                }
+
+                                if (entry.kind === 'expense') {
+                                  const exp = entry.item;
+                                  return (
+                                    <div key={`exp-${exp.id}`} className="flex justify-between items-center py-4">
+                                      <div className="flex items-center gap-4 min-w-0">
+                                        <div className="p-2 rounded-lg bg-zinc-800 text-zinc-400 shrink-0">
+                                          <ReceiptIndianRupee size={16} />
+                                        </div>
+                                        <div className="min-w-0">
+                                          <p className="text-sm font-bold text-white truncate">{exp.description}</p>
+                                          <p className="rowina-mono text-[9px] text-zinc-500 uppercase">EXPENSE • {exp.category}</p>
+                                        </div>
+                                      </div>
+                                      <p className="font-bold text-rose-500 shrink-0 ml-3 whitespace-nowrap">-{f(exp.amount)}</p>
+                                    </div>
+                                  );
+                                }
+
+                                if (entry.kind === 'restock') {
+                                  const restock = entry.item;
+                                  const product = products.find(p => p.id === restock.productId);
+                                  return (
+                                    <div key={`restock-${restock.id}`} className="flex justify-between items-center py-4">
+                                      <div className="flex items-center gap-4 min-w-0">
+                                        <div className="p-2 rounded-lg bg-emerald-500/10 text-emerald-500 shrink-0">
+                                          <Package size={16} />
+                                        </div>
+                                        <div className="min-w-0">
+                                          <p className="text-sm font-bold text-white truncate">{product?.name || 'Unknown Product'}</p>
+                                          <p className="rowina-mono text-[9px] text-emerald-500/80 uppercase">
+                                            RESTOCK • +{restock.quantity} {product?.unit || 'units'} ({f(restock.unitCost)}/ea)
+                                          </p>
+                                        </div>
+                                      </div>
+                                      <p className="font-bold text-emerald-500 shrink-0 ml-3 whitespace-nowrap">
+                                        {f(restock.quantity * restock.unitCost)}
+                                      </p>
+                                    </div>
+                                  );
+                                }
+
+                                const tx = entry.item;
+                                const client = clients.find(c => c.id === tx.clientId);
+                                return (
+                                  <div key={`tx-${tx.id}`} className="flex justify-between items-center py-4">
+                                    <div className="flex items-center gap-4 min-w-0">
+                                      <div className={cn(
+                                        "p-2 rounded-lg shrink-0",
+                                        tx.type === 'PAYMENT' ? "bg-emerald-500/10 text-emerald-500" : "bg-rose-500/10 text-rose-500"
+                                      )}>
+                                        <Users size={16} />
+                                      </div>
+                                      <div className="min-w-0">
+                                        <p className="text-sm font-bold text-white truncate">
+                                          {client?.name || 'Client'} — {tx.description}
+                                        </p>
+                                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                                          CLIENT {tx.type}
+                                        </p>
+                                      </div>
+                                    </div>
+                                    <p className={cn(
+                                      "font-bold shrink-0 ml-3 whitespace-nowrap",
+                                      tx.type === 'PAYMENT' ? "text-emerald-500" : "text-rose-500"
+                                    )}>
+                                      {tx.type === 'PAYMENT' ? '+' : '-'}{f(tx.amount)}
                                     </p>
                                   </div>
-                                  <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
-                                  <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
-                                    {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
-                                  </p>
-                                  <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">
-                                    METHOD: {sale.paymentMethod} • QTY: {sale.quantity}
-                                  </p>
-                                </div>
-                                <div className="text-right shrink-0">
-                                  <p className="text-xl font-bold text-rowina-blue">
-                                    {f(sale.quantity * sale.sellingPrice - sale.discount)}
-                                  </p>
-                                  <div className="flex items-center justify-end gap-3 mt-2">
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        const st = stores.find(s => s.id === sale.storeId);
-                                        const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
-                                        const matchedPhone =
-                                          (sale.customerPhone || '').trim() ||
-                                          (sale.customerName
-                                            ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
-                                            : '');
-                                        setSendMessagePayload({
-                                          mode: 'receipt',
-                                          title: `Send Receipt ${receiptNo}`,
-                                          subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
-                                          recipientName: customerLabel,
-                                          initialPhone: matchedPhone,
-                                          message: buildReceiptMessage({
-                                            sale,
-                                            product,
-                                            store: st,
-                                            issuedBy: userProfile?.displayName || userProfile?.email || undefined,
-                                            formattedDate,
-                                            f
-                                          })
-                                        });
-                                      }}
-                                      className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <MessageCircle size={10} /> SEND
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setSelectedHistoryReceiptId(sale.id);
-                                        setTimeout(() => window.print(), 120);
-                                      }}
-                                      className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
-                                    >
-                                      <Printer size={10} /> PRINT RECEIPT
-                                    </button>
-                                  </div>
-                                </div>
-                              </div>
-                            );
-                          })}
-
-                          {dayInvoices.map(inv => (
-                            <div key={`doc-inv-${inv.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                              <div>
-                                <div className="flex items-center gap-2 mb-1">
-                                  <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-emerald-500/20 text-emerald-500">
-                                    INVOICE
-                                  </span>
-                                  <span className={cn(
-                                    "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
-                                    inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" :
-                                    inv.status === 'Overdue' ? "bg-rose-500/20 text-rose-500" : "bg-rowina-blue/20 text-rowina-blue"
-                                  )}>
-                                    {inv.status}
-                                  </span>
-                                  <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                    {safeFormatDate(inv.date, 'MMM dd, yyyy')}
-                                  </p>
-                                </div>
-                                <h4 className="font-bold text-white text-lg">{inv.clientName}</h4>
-                                <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
-                                  {inv.items.length} ITEMS • BAL: {f(inv.totalAmount - inv.paidAmount)}
-                                </p>
-                              </div>
-                              <div className="text-right">
-                                <p className="text-xl font-bold text-white">{f(inv.totalAmount)}</p>
-                                {inv.status !== 'Paid' && (
-                                  <div className="flex items-center justify-end gap-2 mt-2">
-                                    <button
-                                      type="button"
-                                      onClick={() => {
-                                        const matchedClient = clients.find(
-                                          c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
-                                        );
-                                        const st = stores.find(s => s.id === inv.storeId);
-                                        const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
-                                        setSendMessagePayload({
-                                          mode: 'invoice_reminder',
-                                          title: `Invoice Reminder • ${inv.clientName}`,
-                                          subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
-                                          recipientName: inv.clientName,
-                                          initialPhone: matchedClient?.phone || '',
-                                          message: buildInvoiceReminderMessage({
-                                            invoice: inv,
-                                            storeName: st?.name,
-                                            formattedDate,
-                                            f
-                                          })
-                                        });
-                                      }}
-                                      className="px-3 py-1 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold cursor-pointer flex items-center gap-1"
-                                    >
-                                      <MessageCircle size={10} /> REMIND
-                                    </button>
-                                    <button
-                                      type="button"
-                                      onClick={() => handlePayInvoice(inv)}
-                                      className="px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
-                                    >
-                                      PAY
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
+                                );
+                              })}
                             </div>
-                          ))}
+                            {!isActivityExpanded && hiddenActivityCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedHistorySections(prev => ({ ...prev, [activityExpandKey]: true }))}
+                                className="w-full py-3 rounded-2xl border border-dashed border-zinc-800 text-[10px] rowina-mono font-bold text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all cursor-pointer uppercase tracking-widest"
+                              >
+                                +{hiddenActivityCount} MORE {hiddenActivityCount === 1 ? 'ACTIVITY' : 'ACTIVITIES'} ON THIS DAY (CAPPED AT {HISTORY_ACTIVITY_LIMIT}) — SHOW ALL
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
 
-                          {dayQuotations.map(q => (
-                            <div key={`doc-q-${q.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center">
-                              <div>
-                                <div className="flex items-center gap-2 mb-1">
-                                  <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-300">
-                                    QUOTATION
-                                  </span>
-                                  <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
-                                    {q.status}
-                                  </span>
-                                  <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
-                                    {safeFormatDate(q.date, 'MMM dd, yyyy')}
-                                  </p>
-                                </div>
-                                <h4 className="font-bold text-white text-lg">{q.clientName}</h4>
-                                <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
-                                  {q.items.length} ITEMS • EXPIRES: {q.expiryDate || 'N/A'}
-                                </p>
-                              </div>
-                              <div className="text-right">
-                                <p className="text-xl font-bold text-white">{f(q.totalAmount)}</p>
-                                {q.status !== 'Accepted' && (
-                                  <button
-                                    type="button"
-                                    onClick={() => handleConvertQuotationToInvoice(q)}
-                                    className="mt-2 px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
-                                  >
-                                    CONVERT
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          ))}
+                  {/* Documents of the Day (capped at 10 by default) */}
+                  {historyFilter !== 'ACTIVITY' && (() => {
+                    const HISTORY_DOCS_LIMIT = 10;
+                    const docsExpandKey = `${activeHistoryDate}:DOCUMENTS`;
+                    const isDocsExpanded = Boolean(expandedHistorySections[docsExpandKey]);
+                    type HistoryDocEntry =
+                      | { kind: 'receipt'; item: Sale }
+                      | { kind: 'invoice'; item: Invoice }
+                      | { kind: 'quotation'; item: Quotation };
+
+                    const allHistoryDocs: HistoryDocEntry[] = [
+                      ...[...daySales].reverse().map(item => ({ kind: 'receipt' as const, item })),
+                      ...[...dayInvoices].reverse().map(item => ({ kind: 'invoice' as const, item })),
+                      ...[...dayQuotations].reverse().map(item => ({ kind: 'quotation' as const, item })),
+                    ];
+                    const visibleHistoryDocs = isDocsExpanded
+                      ? allHistoryDocs
+                      : allHistoryDocs.slice(0, HISTORY_DOCS_LIMIT);
+                    const hiddenHistoryDocsCount = allHistoryDocs.length - visibleHistoryDocs.length;
+
+                    return (
+                      <div className="space-y-4">
+                        <div className="flex flex-wrap justify-between items-center gap-2">
+                          <div className="flex items-center gap-2">
+                            <h3 className="rowina-mono text-xs font-bold text-rowina-blue uppercase tracking-widest">
+                              Documents of the Day
+                            </h3>
+                            {totalDocumentsCount > HISTORY_DOCS_LIMIT && (
+                              <span className="px-2 py-0.5 rounded-full bg-zinc-800 text-zinc-400 rowina-mono text-[9px] font-bold">
+                                {visibleHistoryDocs.length} OF {totalDocumentsCount}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-3">
+                            <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                              {daySales.length} RECEIPTS • {dayInvoices.length} INVOICES • {dayQuotations.length} QUOTES
+                            </span>
+                            {totalDocumentsCount > HISTORY_DOCS_LIMIT && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedHistorySections(prev => ({
+                                  ...prev,
+                                  [docsExpandKey]: !prev[docsExpandKey]
+                                }))}
+                                className="rowina-mono text-[9px] font-bold uppercase tracking-widest text-rowina-blue hover:underline cursor-pointer"
+                              >
+                                {isDocsExpanded ? `SHOW ONLY ${HISTORY_DOCS_LIMIT}` : `SHOW ALL ${totalDocumentsCount}`}
+                              </button>
+                            )}
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  )}
+
+                        {totalDocumentsCount === 0 ? (
+                          <div className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl">
+                            <EmptyState
+                              icon={FileText}
+                              title="No Documents for This Day"
+                              description={`No receipts, invoices, or quotations were issued on ${safeFormatDate(activeHistoryDate, 'MMM dd, yyyy', activeHistoryDate)}.`}
+                            />
+                          </div>
+                        ) : (
+                          <>
+                            <div className="grid grid-cols-1 gap-4">
+                              {visibleHistoryDocs.map(docEntry => {
+                                if (docEntry.kind === 'receipt') {
+                                  const sale = docEntry.item;
+                                  const product = products.find(p => p.id === sale.productId);
+                                  const customerLabel = getReceiptCustomerLabel(sale);
+                                  const customerId = getReceiptCustomerId(sale);
+                                  const receiptNo = getReceiptNumber(sale);
+                                  return (
+                                    <div
+                                      key={`doc-rec-${sale.id}`}
+                                      onClick={() => setSelectedHistoryReceiptId(sale.id)}
+                                      className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center gap-3 cursor-pointer hover:border-rowina-blue/50 transition-all group"
+                                    >
+                                      <div className="min-w-0 pr-4">
+                                        <div className="flex flex-wrap items-center gap-2 mb-1">
+                                          <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-rowina-blue/20 text-rowina-blue">
+                                            RECEIPT
+                                          </span>
+                                          <span className="rowina-mono text-[8px] text-zinc-400 uppercase">{receiptNo}</span>
+                                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                            {safeFormatDate(sale.date, 'MMM dd, yyyy')}
+                                          </p>
+                                        </div>
+                                        <h4 className="font-bold text-white text-lg truncate">{product?.name || 'Unknown Item'}</h4>
+                                        <p className="rowina-mono text-[10px] text-rowina-blue/90 uppercase mt-0.5 truncate">
+                                          {sale.customerName ? `CUSTOMER: ${customerLabel} (${customerId})` : `CUSTOMER ID: ${customerId}`}
+                                        </p>
+                                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase mt-0.5">
+                                          METHOD: {sale.paymentMethod} • QTY: {sale.quantity}
+                                        </p>
+                                      </div>
+                                      <div className="text-right shrink-0">
+                                        <p className="text-lg sm:text-xl font-bold text-rowina-blue whitespace-nowrap">
+                                          {f(sale.quantity * sale.sellingPrice - sale.discount)}
+                                        </p>
+                                        <div className="flex items-center justify-end gap-3 mt-2">
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const st = stores.find(s => s.id === sale.storeId);
+                                              const formattedDate = safeFormatDate(sale.date, 'MMMM dd, yyyy');
+                                              const matchedPhone =
+                                                (sale.customerPhone || '').trim() ||
+                                                (sale.customerName
+                                                  ? clients.find(c => c.name.trim().toLowerCase() === sale.customerName!.trim().toLowerCase())?.phone || ''
+                                                  : '');
+                                              setSendMessagePayload({
+                                                mode: 'receipt',
+                                                title: `Send Receipt ${receiptNo}`,
+                                                subtitle: `${product?.name || 'Sold Item'} • ${customerLabel}`,
+                                                recipientName: customerLabel,
+                                                initialPhone: matchedPhone,
+                                                message: buildReceiptMessage({
+                                                  sale,
+                                                  product,
+                                                  store: st,
+                                                  issuedBy: userProfile?.displayName || userProfile?.email || undefined,
+                                                  formattedDate,
+                                                  f
+                                                })
+                                              });
+                                            }}
+                                            className="rowina-mono text-[8px] font-bold text-emerald-500 hover:opacity-80 flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <MessageCircle size={10} /> SEND
+                                          </button>
+                                          <button
+                                            type="button"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              setSelectedHistoryReceiptId(sale.id);
+                                              setTimeout(() => window.print(), 120);
+                                            }}
+                                            className="rowina-mono text-[8px] font-bold text-zinc-500 hover:text-rowina-blue flex items-center gap-1 cursor-pointer"
+                                          >
+                                            <Printer size={10} /> PRINT RECEIPT
+                                          </button>
+                                        </div>
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
+                                if (docEntry.kind === 'invoice') {
+                                  const inv = docEntry.item;
+                                  return (
+                                    <div key={`doc-inv-${inv.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center gap-3">
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-2 mb-1">
+                                          <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-emerald-500/20 text-emerald-500">
+                                            INVOICE
+                                          </span>
+                                          <span className={cn(
+                                            "text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase",
+                                            inv.status === 'Paid' ? "bg-emerald-500/20 text-emerald-500" :
+                                            inv.status === 'Overdue' ? "bg-rose-500/20 text-rose-500" : "bg-rowina-blue/20 text-rowina-blue"
+                                          )}>
+                                            {inv.status}
+                                          </span>
+                                          <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                            {safeFormatDate(inv.date, 'MMM dd, yyyy')}
+                                          </p>
+                                        </div>
+                                        <h4 className="font-bold text-white text-lg truncate">{inv.clientName}</h4>
+                                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                          {inv.items.length} ITEMS • BAL: {f(inv.totalAmount - inv.paidAmount)}
+                                        </p>
+                                      </div>
+                                      <div className="text-right shrink-0">
+                                        <p className="text-lg sm:text-xl font-bold text-white whitespace-nowrap">{f(inv.totalAmount)}</p>
+                                        {inv.status !== 'Paid' && (
+                                          <div className="flex items-center justify-end gap-2 mt-2">
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                const matchedClient = clients.find(
+                                                  c => (inv.clientId && c.id === inv.clientId) || c.name.trim().toLowerCase() === inv.clientName.trim().toLowerCase()
+                                                );
+                                                const st = stores.find(s => s.id === inv.storeId);
+                                                const formattedDate = safeFormatDate(inv.date, 'MMM dd, yyyy');
+                                                setSendMessagePayload({
+                                                  mode: 'invoice_reminder',
+                                                  title: `Invoice Reminder • ${inv.clientName}`,
+                                                  subtitle: `BALANCE DUE: ${f(Math.max(0, inv.totalAmount - inv.paidAmount))}`,
+                                                  recipientName: inv.clientName,
+                                                  initialPhone: matchedClient?.phone || '',
+                                                  message: buildInvoiceReminderMessage({
+                                                    invoice: inv,
+                                                    storeName: st?.name,
+                                                    formattedDate,
+                                                    f
+                                                  })
+                                                });
+                                              }}
+                                              className="px-3 py-1 bg-emerald-500/15 text-emerald-500 rounded hover:bg-emerald-500 hover:text-white transition-all text-[8px] rowina-mono font-bold cursor-pointer flex items-center gap-1"
+                                            >
+                                              <MessageCircle size={10} /> REMIND
+                                            </button>
+                                            <button
+                                              type="button"
+                                              onClick={() => handlePayInvoice(inv)}
+                                              className="px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
+                                            >
+                                              PAY
+                                            </button>
+                                          </div>
+                                        )}
+                                      </div>
+                                    </div>
+                                  );
+                                }
+
+                                const q = docEntry.item;
+                                return (
+                                  <div key={`doc-q-${q.id}`} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center gap-3">
+                                    <div className="min-w-0">
+                                      <div className="flex items-center gap-2 mb-1">
+                                        <span className="text-[7px] font-bold px-2 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-300">
+                                          QUOTATION
+                                        </span>
+                                        <span className="text-[7px] font-bold px-1.5 py-0.5 rounded rowina-mono uppercase bg-zinc-800 text-zinc-400">
+                                          {q.status}
+                                        </span>
+                                        <p className="rowina-mono text-[8px] text-zinc-500 uppercase">
+                                          {safeFormatDate(q.date, 'MMM dd, yyyy')}
+                                        </p>
+                                      </div>
+                                      <h4 className="font-bold text-white text-lg truncate">{q.clientName}</h4>
+                                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase">
+                                        {q.items.length} ITEMS • EXPIRES: {q.expiryDate || 'N/A'}
+                                      </p>
+                                    </div>
+                                    <div className="text-right shrink-0">
+                                      <p className="text-lg sm:text-xl font-bold text-white whitespace-nowrap">{f(q.totalAmount)}</p>
+                                      {q.status !== 'Accepted' && (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleConvertQuotationToInvoice(q)}
+                                          className="mt-2 px-3 py-1 bg-zinc-800 rounded hover:bg-emerald-500 hover:text-black transition-all text-[8px] rowina-mono font-bold cursor-pointer"
+                                        >
+                                          CONVERT
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                            {!isDocsExpanded && hiddenHistoryDocsCount > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => setExpandedHistorySections(prev => ({ ...prev, [docsExpandKey]: true }))}
+                                className="w-full py-3 rounded-2xl border border-dashed border-zinc-800 text-[10px] rowina-mono font-bold text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all cursor-pointer uppercase tracking-widest"
+                              >
+                                +{hiddenHistoryDocsCount} MORE {hiddenHistoryDocsCount === 1 ? 'DOCUMENT' : 'DOCUMENTS'} ON THIS DAY (CAPPED AT {HISTORY_DOCS_LIMIT}) — SHOW ALL
+                              </button>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    );
+                  })()}
                 </>
               );
             })()}
@@ -9125,18 +9257,20 @@ export default function App() {
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between">
-                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Daily Revenue</p>
-                      <div className="mt-2 min-w-0">
-                        <p className={cn(getAdaptiveFigureSize(f(revenue), 'report'), "font-bold tracking-tight tabular-nums leading-tight break-words text-white")}>{f(revenue)}</p>
+                      <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Daily Revenue</p>
+                      <div className="mt-2 min-w-0 w-full">
+                        <AdaptiveFigure text={f(revenue)} variant="report" className="font-bold tracking-tight text-white" />
                       </div>
                     </div>
                     {userRole === 'executive' && (
                       <div className="bg-rowina-gray p-5 sm:p-6 rounded-[32px] border border-zinc-800 relative min-h-[110px] min-w-0 overflow-hidden flex flex-col justify-between">
-                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest">Daily Profit</p>
-                        <div className="mt-2 min-w-0">
-                          <p className={cn(getAdaptiveFigureSize(f(netProfit), 'report'), "font-bold tracking-tight tabular-nums leading-tight break-words", netProfit >= 0 ? "text-emerald-500" : "text-rose-500")}>
-                            {f(netProfit)}
-                          </p>
+                        <p className="rowina-mono text-[10px] text-zinc-500 uppercase tracking-widest truncate">Daily Profit</p>
+                        <div className="mt-2 min-w-0 w-full">
+                          <AdaptiveFigure
+                            text={f(netProfit)}
+                            variant="report"
+                            className={cn("font-bold tracking-tight", netProfit >= 0 ? "text-emerald-500" : "text-rose-500")}
+                          />
                         </div>
                       </div>
                     )}
@@ -9832,111 +9966,180 @@ export default function App() {
                   );
                 }
 
-                return filteredStaff.map(member => (
-                  <div key={member.id} className="bg-rowina-gray border border-zinc-800 p-6 rounded-3xl flex justify-between items-center gap-3">
-                    <div className="flex items-center gap-4 min-w-0">
-                      <div className="w-12 h-12 rounded-full bg-zinc-800 flex items-center justify-center text-zinc-400 shrink-0">
-                        <Users size={24} />
-                      </div>
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 flex-wrap">
-                          <h4 className="font-bold text-white text-sm truncate">{member.displayName || 'Unnamed Staff'}</h4>
-                          <span className={cn(
-                            "px-2 py-0.5 rounded text-[7px] font-bold rowina-mono uppercase",
-                            member.id.includes('@') ? "bg-amber-500/10 text-amber-400" : "bg-emerald-500/10 text-emerald-400"
-                          )}>
-                            {member.id.includes('@') ? 'PENDING LOGIN' : 'ACTIVE'}
-                          </span>
+                return filteredStaff.map(member => {
+                  const emailKey = (member.email || '').trim().toLowerCase();
+                  const assignedPassword = userRole === 'executive' && emailKey ? staffAssignedPasswords[emailKey] || '' : '';
+                  const isVisible = revealedStaffPasswordEmails[emailKey] !== false;
+                  const isCopied = copiedStaffPasswordEmail === emailKey;
+
+                  return (
+                    <div
+                      key={member.id}
+                      className="bg-rowina-gray border border-zinc-800/90 p-4 sm:p-5 rounded-2xl flex flex-col justify-between gap-3.5 min-w-0 hover:border-zinc-700 transition-colors"
+                    >
+                      {/* Top Header Row: Identity + Edit/Delete */}
+                      <div className="flex items-start justify-between gap-3 min-w-0">
+                        <div className="flex items-center gap-3 min-w-0 flex-1">
+                          <div className="w-10 h-10 rounded-xl bg-zinc-800/90 border border-zinc-700/50 flex items-center justify-center text-zinc-400 shrink-0">
+                            <Users size={18} />
+                          </div>
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <h4 className="font-bold text-white text-xs sm:text-sm truncate">
+                                {member.displayName || 'Unnamed Staff'}
+                              </h4>
+                              <span
+                                className={cn(
+                                  "px-1.5 py-0.5 rounded-md text-[8px] font-bold rowina-mono uppercase tracking-wider shrink-0",
+                                  member.id.includes('@')
+                                    ? "bg-amber-500/10 text-amber-400"
+                                    : "bg-emerald-500/10 text-emerald-400"
+                                )}
+                              >
+                                {member.id.includes('@') ? 'PENDING' : 'ACTIVE'}
+                              </span>
+                            </div>
+                            <p className="rowina-mono text-[10px] text-zinc-400 truncate">
+                              {member.email}
+                            </p>
+                          </div>
                         </div>
-                        <p className="rowina-mono text-[9px] text-zinc-500 uppercase truncate">{member.email}</p>
-                        <div className="flex flex-wrap gap-1 mt-1.5">
-                          <button 
+
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          <button
                             type="button"
-                            onClick={async () => {
-                              try {
-                                const newRole: UserRole = member.role === 'executive' ? 'employee' : 'executive';
-                                const ownerUid = member.ownerId || accountOwnerId || user?.uid || '';
-                                const result = await commitOfflineFirst({
-                                  label: `Role change: ${member.displayName || member.email}`,
-                                  ops: [{ op: 'update', collection: 'users', id: member.id, data: { role: newRole, ownerId: ownerUid } }],
-                                  commitPromise: () => updateDoc(doc(db, 'users', member.id), { role: newRole, tempPassword: deleteField() }),
-                                  onImmediateLocalUpdate: () => {
-                                    setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
-                                  }
-                                });
-                                setGlobalSuccess(
-                                  result.queuedOffline
-                                    ? `${member.displayName || member.email} updated offline — auto-syncs when online.`
-                                    : `${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`
-                                );
-                              } catch (err) {
-                                setGlobalError("Failed to update staff role.");
-                                handleFirestoreError(err, OperationType.UPDATE, `users/${member.id}`);
-                              }
+                            onClick={() => {
+                              closeAllModals();
+                              setEditingStaff(member);
+                              setStaffForm({
+                                email: member.email || '',
+                                role: member.role || 'employee',
+                                displayName: member.displayName || '',
+                                assignedStoreIds: member.assignedStoreIds || [],
+                                canViewFinancialBreakdown: true,
+                                canUploadLogo: member.role === 'executive',
+                                tempPassword: ''
+                              });
+                              setIsStaffModalOpen(true);
                             }}
-                            className={cn(
-                              "px-2 py-0.5 rounded text-[8px] font-bold rowina-mono uppercase transition-all hover:scale-105 cursor-pointer",
-                              member.role === 'executive' ? "bg-rowina-blue/10 text-rowina-blue" : "bg-zinc-800 text-zinc-500"
-                            )}
+                            aria-label="Edit staff member"
+                            className="w-8 h-8 rounded-xl bg-rowina-black/60 border border-zinc-800 flex items-center justify-center text-zinc-400 hover:text-rowina-blue hover:border-rowina-blue/40 transition-all cursor-pointer"
                           >
-                            {member.role === 'executive' ? 'EXEC' : 'STAFF'}
+                            <Edit2 size={14} />
                           </button>
-                          {member.role !== 'executive' && (
-                            <span className={cn(
-                              "px-2 py-0.5 rounded text-[8px] font-bold rowina-mono uppercase",
-                              member.canViewFinancialBreakdown !== false ? "bg-rowina-blue/10 text-rowina-blue" : "bg-zinc-900 text-zinc-600"
-                            )}>
-                              {member.canViewFinancialBreakdown !== false ? 'LIMITED BREAKDOWN' : 'NO BREAKDOWN'}
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteStaff(member.id)}
+                            aria-label="Delete staff member"
+                            className="w-8 h-8 rounded-xl bg-rowina-black/60 border border-zinc-800 flex items-center justify-center text-zinc-400 hover:text-rose-500 hover:border-rose-500/40 transition-all cursor-pointer"
+                          >
+                            <Trash2 size={14} />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Assigned Password Row (Executive Only) */}
+                      {assignedPassword && (
+                        <div className="flex items-center justify-between gap-2 bg-rowina-black/70 border border-zinc-800/90 rounded-xl px-3 py-2 min-w-0">
+                          <div className="flex items-center gap-2 min-w-0 flex-1">
+                            <Key size={12} className="text-rowina-blue shrink-0" />
+                            <span className="rowina-mono text-[9px] text-zinc-500 uppercase tracking-wider shrink-0">PASS</span>
+                            <span className="font-mono text-[11px] font-bold text-white truncate select-all">
+                              {isVisible ? assignedPassword : '••••••••'}
                             </span>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setRevealedStaffPasswordEmails(prev => ({
+                                  ...prev,
+                                  [emailKey]: !(prev[emailKey] !== false)
+                                }))
+                              }
+                              aria-label={isVisible ? 'Hide assigned password' : 'Show assigned password'}
+                              className="p-1 text-zinc-500 hover:text-white transition-colors cursor-pointer"
+                            >
+                              {isVisible ? <EyeOff size={13} /> : <Eye size={13} />}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await navigator.clipboard.writeText(assignedPassword);
+                                  setCopiedStaffPasswordEmail(emailKey);
+                                  setTimeout(() => setCopiedStaffPasswordEmail(''), 1800);
+                                } catch {
+                                  // ignore clipboard error
+                                }
+                              }}
+                              aria-label="Copy assigned password"
+                              className="px-2 py-1 rounded-lg bg-zinc-900 border border-zinc-800 hover:border-rowina-blue/40 text-zinc-400 hover:text-rowina-blue transition-colors cursor-pointer flex items-center gap-1 rowina-mono text-[8px] font-bold uppercase"
+                            >
+                              <Copy size={11} />
+                              {isCopied ? 'COPIED' : 'COPY'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Footer Metadata Row: Role & Stores */}
+                      <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-800/70 flex-wrap">
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const newRole: UserRole = member.role === 'executive' ? 'employee' : 'executive';
+                              const ownerUid = member.ownerId || accountOwnerId || user?.uid || '';
+                              const result = await commitOfflineFirst({
+                                label: `Role change: ${member.displayName || member.email}`,
+                                ops: [{ op: 'update', collection: 'users', id: member.id, data: { role: newRole, ownerId: ownerUid } }],
+                                commitPromise: () => updateDoc(doc(db, 'users', member.id), { role: newRole, tempPassword: deleteField() }),
+                                onImmediateLocalUpdate: () => {
+                                  setStaff(prev => prev.map(s => s.id === member.id ? { ...s, role: newRole } : s));
+                                }
+                              });
+                              setGlobalSuccess(
+                                result.queuedOffline
+                                  ? `${member.displayName || member.email} updated offline — auto-syncs when online.`
+                                  : `${member.displayName || member.email} updated to ${newRole === 'executive' ? 'Executive' : 'Staff'}.`
+                              );
+                            } catch (err) {
+                              setGlobalError("Failed to update staff role.");
+                              handleFirestoreError(err, OperationType.UPDATE, `users/${member.id}`);
+                            }
+                          }}
+                          className={cn(
+                            "px-2.5 py-1 rounded-lg text-[9px] font-bold rowina-mono uppercase tracking-wider transition-all hover:opacity-90 cursor-pointer shrink-0",
+                            member.role === 'executive' ? "bg-rowina-blue/15 text-rowina-blue border border-rowina-blue/30" : "bg-zinc-800 text-zinc-300 border border-zinc-700/60"
                           )}
+                        >
+                          {member.role === 'executive' ? 'EXEC' : 'STAFF'}
+                        </button>
+
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                           {member.assignedStoreIds && member.assignedStoreIds.length > 0 ? (
                             member.assignedStoreIds.map(storeId => {
                               const store = stores.find(s => s.id === storeId);
                               return store ? (
-                                <span key={storeId} className="px-2 py-0.5 rounded bg-zinc-800 text-zinc-400 text-[8px] font-bold rowina-mono uppercase">
+                                <span
+                                  key={storeId}
+                                  className="px-2 py-1 rounded-lg bg-rowina-black/70 border border-zinc-800/80 text-zinc-300 text-[9px] font-bold rowina-mono uppercase max-w-[140px] truncate"
+                                >
                                   {store.name}
                                 </span>
                               ) : null;
                             })
                           ) : (
-                            <span className="px-2 py-0.5 rounded bg-zinc-900 text-zinc-600 text-[8px] font-bold rowina-mono uppercase">
-                              {member.role === 'executive' ? 'ALL STORES' : 'NO STORES ASSIGNED'}
+                            <span className="px-2 py-1 rounded-lg bg-rowina-black/50 border border-zinc-800/60 text-zinc-500 text-[9px] font-bold rowina-mono uppercase">
+                              {member.role === 'executive' ? 'ALL STORES' : 'NO STORES'}
                             </span>
                           )}
                         </div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
-                      <button 
-                        type="button"
-                        onClick={() => {
-                          closeAllModals();
-                          setEditingStaff(member);
-                          setStaffForm({ 
-                            email: member.email || '', 
-                            role: member.role || 'employee', 
-                            displayName: member.displayName || '',
-                            assignedStoreIds: member.assignedStoreIds || [],
-                            canViewFinancialBreakdown: member.canViewFinancialBreakdown !== false,
-                            canUploadLogo: member.role === 'executive',
-                            tempPassword: ''
-                          });
-                          setIsStaffModalOpen(true);
-                        }}
-                        className="p-2 text-zinc-500 hover:text-rowina-blue transition-colors cursor-pointer"
-                      >
-                        <Edit2 size={16} />
-                      </button>
-                      <button 
-                        type="button"
-                        onClick={() => handleDeleteStaff(member.id)}
-                        className="p-2 text-zinc-500 hover:text-rose-500 transition-colors cursor-pointer"
-                      >
-                        <Trash2 size={16} />
-                      </button>
-                    </div>
-                  </div>
-                ));
+                  );
+                });
               })()}
             </div>
           </motion.div>
@@ -10084,7 +10287,7 @@ export default function App() {
                 For technical issues or custom feature requests, contact your system administrator.
               </p>
               <div className="pt-4">
-                <p className="rowina-mono text-[10px] text-zinc-600 uppercase tracking-[0.2em]">Rowina Sales Tracker • Version 1.0.0</p>
+                <p className="rowina-mono text-[10px] text-zinc-600 uppercase tracking-[0.2em]">Rowina Audit • Version 1.0.0</p>
               </div>
             </div>
           </motion.div>
@@ -10674,9 +10877,28 @@ export default function App() {
                       </div>
                       <p className="text-[8px] text-zinc-500 px-2 uppercase tracking-tight">
                         {editingStaff
-                          ? "Enter a new password for pending staff, or leave blank to keep current login."
+                          ? "Enter a new password to update their login, or leave blank to keep the current password."
                           : "Set a 6+ char temporary password for email login (or leave blank if they will use Sign Up / Google)."}
                       </p>
+                      {editingStaff && (() => {
+                        const existingAssigned = staffAssignedPasswords[(editingStaff.email || '').trim().toLowerCase()] || '';
+                        if (!existingAssigned) return null;
+                        return (
+                          <div className="mx-2 px-3 py-2 rounded-xl bg-rowina-black border border-zinc-800 flex items-center justify-between gap-2">
+                            <span className="rowina-mono text-[9px] text-zinc-400 uppercase flex items-center gap-1.5">
+                              <Key size={11} className="text-rowina-blue" /> Current Password:
+                              <strong className="font-mono text-white text-[11px] normal-case select-all">{existingAssigned}</strong>
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setStaffForm(prev => ({ ...prev, tempPassword: existingAssigned }))}
+                              className="rowina-mono text-[8px] font-bold text-rowina-blue hover:underline uppercase cursor-pointer shrink-0"
+                            >
+                              FILL
+                            </button>
+                          </div>
+                        );
+                      })()}
                     </div>
                     <div className="space-y-2">
                       <label className="text-[10px] rowina-mono text-zinc-500 ml-2">USER ROLE</label>
@@ -10756,34 +10978,6 @@ export default function App() {
                         </>
                       )}
                     </div>
-                    {staffForm.role === 'employee' && (
-                      <div className="space-y-2">
-                        <label className="text-[10px] rowina-mono text-zinc-500 ml-2">EMPLOYEE SECTION ACCESS</label>
-                        <div className="space-y-2">
-                          <button
-                            type="button"
-                            onClick={() => setStaffForm({ ...staffForm, canViewFinancialBreakdown: !staffForm.canViewFinancialBreakdown })}
-                            className={cn(
-                              "w-full p-3.5 rounded-2xl border flex items-center justify-between gap-3 text-left transition-all cursor-pointer",
-                              staffForm.canViewFinancialBreakdown
-                                ? "bg-rowina-blue/10 border-rowina-blue/40 text-white"
-                                : "bg-rowina-black border-zinc-800 text-zinc-500"
-                            )}
-                          >
-                            <div>
-                              <p className="text-[10px] rowina-mono font-bold uppercase tracking-wider">Period Financial Breakdown (Limited)</p>
-                              <p className="text-[9px] text-zinc-400 mt-0.5">Shows revenue, sales, and expenses — hides profit, margin &amp; COGS</p>
-                            </div>
-                            <span className={cn(
-                              "px-2.5 py-1 rounded-lg text-[8px] rowina-mono font-bold uppercase shrink-0",
-                              staffForm.canViewFinancialBreakdown ? "bg-rowina-blue text-black" : "bg-zinc-800 text-zinc-400"
-                            )}>
-                              {staffForm.canViewFinancialBreakdown ? 'ENABLED' : 'HIDDEN'}
-                            </span>
-                          </button>
-                        </div>
-                      </div>
-                    )}
                     {globalError && (
                       <div className="bg-rose-500/10 border border-rose-500/30 rounded-2xl px-4 py-3 text-rose-400 text-[10px] rowina-mono font-bold uppercase tracking-wider flex items-center gap-2">
                         <AlertTriangle size={14} className="shrink-0" />
@@ -11416,7 +11610,7 @@ export default function App() {
                   <div className="space-y-6">
                     <div className="bg-rowina-black/50 p-6 rounded-3xl border border-zinc-800 space-y-4">
                       <p className="text-sm text-zinc-400 leading-relaxed">
-                        Need assistance with Rowina Sales Tracker? Contact our executive support line or check the help documentation.
+                        Need assistance with Rowina Audit? Contact our executive support line or check the help documentation.
                       </p>
                       <div className="space-y-3">
                         <a href="tel:+123456789" className="flex items-center gap-4 p-4 bg-zinc-900 rounded-2xl border border-zinc-800 hover:border-rowina-blue transition-colors">
@@ -11576,9 +11770,9 @@ export default function App() {
         payload={sendMessagePayload}
         clients={clients}
         onClose={() => setSendMessagePayload(null)}
-        onConfirmed={(result) =>
+        onSent={(channel, recipient) =>
           setGlobalSuccess(
-            `${result.channel === 'whatsapp' ? 'WhatsApp' : 'SMS'} message confirmed for ${result.recipient} (${result.logId}).`
+            `${channel === 'whatsapp' ? 'WhatsApp' : 'SMS'} composer opened for ${recipient}.`
           )
         }
       />

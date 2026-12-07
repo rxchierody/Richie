@@ -1,20 +1,8 @@
 import { Client, ClientTransaction, Invoice, Product, Sale, Store } from '../types';
 import { getReceiptCustomerId, getReceiptNumber } from '../components/ReceiptDetailView';
-import { auth } from '../firebase';
 import { round } from './utils';
 
 export type SendChannel = 'whatsapp' | 'sms';
-
-export interface SendMessageResult {
-  confirmed: boolean;
-  dispatched: boolean;
-  provider: string;
-  channel: SendChannel;
-  recipient: string;
-  sentAt: string;
-  logId: string;
-  externalId?: string | null;
-}
 
 export const COUNTRY_CODE_OPTIONS = [
   { code: '+256', label: 'UG (+256)' },
@@ -81,49 +69,16 @@ export function normalizePhoneNumbers(
   };
 }
 
-export async function confirmAndSendMessage(params: {
-  channel: SendChannel;
-  rawPhone: string;
-  defaultCountryCode?: string;
-  message: string;
-  recipientName?: string;
-  mode?: string;
-}): Promise<SendMessageResult> {
-  const { channel, rawPhone, defaultCountryCode = '+256', message, recipientName, mode } = params;
-  const { smsTarget, isValid } = normalizePhoneNumbers(rawPhone, defaultCountryCode);
-  if (!isValid || !smsTarget) {
-    throw new Error('Enter a valid customer phone number before confirming.');
-  }
-  const trimmedMessage = (message || '').trim();
-  if (!trimmedMessage) {
-    throw new Error('Message content cannot be empty.');
-  }
+export function buildWhatsAppUrl(whatsappDigits: string, message: string): string {
+  const digits = (whatsappDigits || '').replace(/[^\d]/g, '');
+  if (!digits) return '';
+  return `https://wa.me/${digits}?text=${encodeURIComponent(message || '')}`;
+}
 
-  const idToken = await auth.currentUser?.getIdToken();
-  if (!idToken) {
-    throw new Error('Please sign in to confirm and send messages.');
-  }
-
-  const response = await fetch('/api/messages/send', {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${idToken}`
-    },
-    body: JSON.stringify({
-      channel,
-      recipient: smsTarget,
-      message: trimmedMessage,
-      recipientName,
-      mode
-    })
-  });
-
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.error || 'Failed to confirm message send.');
-  }
-  return data as SendMessageResult;
+export function buildSmsUrl(smsTarget: string, message: string): string {
+  const target = (smsTarget || '').replace(/[^\d+]/g, '');
+  if (!target) return '';
+  return `sms:${target}?body=${encodeURIComponent(message || '')}`;
 }
 
 export function buildReceiptMessage(params: {
@@ -145,7 +100,7 @@ export function buildReceiptMessage(params: {
   const netTotal = round(Math.max(0, subtotal - discount));
   const storeLine = store?.name
     ? `${store.name}${store.location ? ` (${store.location})` : ''}`
-    : 'Rowina Sales Tracker';
+    : 'Rowina Audit';
 
   const lines = [
     `*OFFICIAL RECEIPT - ${storeLine}*`,

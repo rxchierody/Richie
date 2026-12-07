@@ -151,15 +151,15 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
     });
   }, [products, scopedSales, sortBy]);
 
-  const { mostProfitable, leastProfitable } = useMemo(() => {
+  const { mostProfitable, leastProfitable, topFiveEntries, totalRankedCount } = useMemo(() => {
     if (entries.length === 0) {
-      return { mostProfitable: null, leastProfitable: null };
+      return { mostProfitable: null, leastProfitable: null, topFiveEntries: [] as ProductMarginEntry[], totalRankedCount: 0 };
     }
     const pool = entries.some((e) => e.hasRealizedSales)
       ? entries.filter((e) => e.hasRealizedSales)
       : entries;
 
-    const sortedByMargin = [...pool].sort((a, b) => {
+    const sortedByProfitability = [...pool].sort((a, b) => {
       if (sortBy === 'profit') {
         if (b.netProfit !== a.netProfit) return b.netProfit - a.netProfit;
         return b.marginPct - a.marginPct;
@@ -169,11 +169,13 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
     });
 
     return {
-      mostProfitable: sortedByMargin[0] || null,
+      mostProfitable: sortedByProfitability[0] || null,
       leastProfitable:
-        sortedByMargin.length > 1
-          ? sortedByMargin[sortedByMargin.length - 1]
+        sortedByProfitability.length > 1
+          ? sortedByProfitability[sortedByProfitability.length - 1]
           : null,
+      topFiveEntries: sortedByProfitability.slice(0, 5),
+      totalRankedCount: sortedByProfitability.length,
     };
   }, [entries, sortBy]);
 
@@ -227,7 +229,7 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
             Product Profit Margin Heatmap
           </h3>
           <p className="text-xs text-zinc-500 mt-1">
-            Color intensity reflects profit margin across your catalog; realized sales override catalog estimates.
+            Showing the top 5 most profitable items alongside your #1 lead and least profitable product.
           </p>
         </div>
 
@@ -306,17 +308,17 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
         </div>
       ) : (
         <>
-          {/* Most & Least Profitable Spotlight */}
+          {/* 1 Lead Most Profitable & 1 Least Profitable Spotlight */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
             {mostProfitable && (
               <button
                 type="button"
                 onClick={() => onSelectProduct(mostProfitable.product.id)}
-                className="text-left bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400 rounded-2xl p-4 transition-all cursor-pointer group"
+                className="text-left bg-emerald-500/10 border border-emerald-500/30 hover:border-emerald-400 rounded-2xl p-4 transition-all cursor-pointer group min-w-0 overflow-hidden"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="rowina-mono text-[10px] font-bold text-emerald-400 uppercase tracking-widest flex items-center gap-1.5">
-                    <TrendingUp size={13} /> Most Profitable Item
+                    <TrendingUp size={13} /> Lead Most Profitable (1)
                   </span>
                   <ArrowUpRight
                     size={14}
@@ -331,7 +333,7 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
                     {mostProfitable.marginPct.toFixed(1)}%
                   </span>
                 </div>
-                <p className="rowina-mono text-[10px] text-zinc-400 mt-1 tabular-nums">
+                <p className="rowina-mono text-[10px] text-zinc-400 mt-1 tabular-nums truncate">
                   {mostProfitable.hasRealizedSales
                     ? `NET PROFIT: ${f(mostProfitable.netProfit)} • ${mostProfitable.unitsSold} SOLD`
                     : `UNIT MARGIN: ${f(mostProfitable.unitMargin)} • CATALOG ESTIMATE`}
@@ -344,7 +346,7 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
                 type="button"
                 onClick={() => onSelectProduct(leastProfitable.product.id)}
                 className={cn(
-                  'text-left rounded-2xl p-4 border transition-all cursor-pointer group',
+                  'text-left rounded-2xl p-4 border transition-all cursor-pointer group min-w-0 overflow-hidden',
                   leastProfitable.marginPct < 15
                     ? 'bg-rose-500/10 border-rose-500/30 hover:border-rose-400'
                     : 'bg-amber-500/10 border-amber-500/30 hover:border-amber-400'
@@ -357,7 +359,7 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
                       leastProfitable.marginPct < 15 ? 'text-rose-400' : 'text-amber-400'
                     )}
                   >
-                    <TrendingDown size={13} /> Least Profitable Item
+                    <TrendingDown size={13} /> Least Profitable (1)
                   </span>
                   <ArrowUpRight
                     size={14}
@@ -380,7 +382,7 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
                     {leastProfitable.marginPct.toFixed(1)}%
                   </span>
                 </div>
-                <p className="rowina-mono text-[10px] text-zinc-400 mt-1 tabular-nums">
+                <p className="rowina-mono text-[10px] text-zinc-400 mt-1 tabular-nums truncate">
                   {leastProfitable.hasRealizedSales
                     ? `NET PROFIT: ${f(leastProfitable.netProfit)} • ${leastProfitable.unitsSold} SOLD`
                     : `UNIT MARGIN: ${f(leastProfitable.unitMargin)} • CATALOG ESTIMATE`}
@@ -389,63 +391,70 @@ const ProfitMarginHeatmap: React.FC<ProfitMarginHeatmapProps> = ({
             )}
           </div>
 
-          {/* Heatmap Tile Grid */}
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-3">
-            {entries.map((entry) => {
-              const style = getCellStyle(entry.marginPct, entry.hasRealizedSales);
-              const isMost = mostProfitable?.product.id === entry.product.id;
-              const isLeast = leastProfitable?.product.id === entry.product.id;
+          {/* Top 5 Most Profitable Heatmap Tiles */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="rowina-mono text-[10px] font-bold text-zinc-400 uppercase tracking-widest">
+                Top 5 Most Profitable Items
+              </span>
+              <span className="rowina-mono text-[9px] text-zinc-500 uppercase">
+                SHOWING {topFiveEntries.length} OF {totalRankedCount}
+              </span>
+            </div>
 
-              return (
-                <button
-                  key={entry.product.id}
-                  type="button"
-                  onClick={() => onSelectProduct(entry.product.id)}
-                  className={cn(
-                    'text-left p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between min-h-[116px]',
-                    style.card,
-                    isMost && 'ring-1 ring-emerald-400/60',
-                    isLeast && 'ring-1 ring-rose-400/60'
-                  )}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <p className="text-xs font-bold text-white truncate">
-                      {entry.product.name}
-                    </p>
-                    {(isMost || isLeast) && (
+            <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
+              {topFiveEntries.map((entry, idx) => {
+                const style = getCellStyle(entry.marginPct, entry.hasRealizedSales);
+                const isMost = mostProfitable?.product.id === entry.product.id;
+
+                return (
+                  <button
+                    key={entry.product.id}
+                    type="button"
+                    onClick={() => onSelectProduct(entry.product.id)}
+                    className={cn(
+                      'text-left p-4 rounded-2xl border transition-all cursor-pointer flex flex-col justify-between min-h-[116px] min-w-0 overflow-hidden',
+                      style.card,
+                      isMost && 'ring-1 ring-emerald-400/60'
+                    )}
+                  >
+                    <div className="flex items-start justify-between gap-2 min-w-0">
+                      <p className="text-xs font-bold text-white truncate">
+                        {entry.product.name}
+                      </p>
                       <span
                         className={cn(
                           'rowina-mono text-[8px] font-bold uppercase shrink-0',
-                          isMost ? 'text-emerald-400' : 'text-rose-400'
+                          isMost ? 'text-emerald-400' : 'text-zinc-400'
                         )}
                       >
-                        {isMost ? 'TOP' : 'LOW'}
+                        {isMost ? '#1 LEAD' : `#${idx + 1}`}
                       </span>
-                    )}
-                  </div>
+                    </div>
 
-                  <div className="my-2">
-                    <p className={cn('text-2xl font-bold tracking-tight tabular-nums', style.text)}>
-                      {entry.marginPct.toFixed(1)}%
-                    </p>
-                    <p className="rowina-mono text-[9px] text-zinc-400 uppercase mt-0.5">
-                      {entry.hasRealizedSales ? `${entry.unitsSold} SOLD` : 'CATALOG EST.'}
-                    </p>
-                  </div>
+                    <div className="my-2">
+                      <p className={cn('text-2xl font-bold tracking-tight tabular-nums whitespace-nowrap', style.text)}>
+                        {entry.marginPct.toFixed(1)}%
+                      </p>
+                      <p className="rowina-mono text-[9px] text-zinc-400 uppercase mt-0.5 truncate">
+                        {entry.hasRealizedSales ? `${entry.unitsSold} SOLD` : 'CATALOG EST.'}
+                      </p>
+                    </div>
 
-                  <div className="pt-2 border-t border-zinc-800/40 flex items-center justify-between gap-2">
-                    <span className="rowina-mono text-[9px] text-zinc-400 tabular-nums truncate">
-                      {entry.hasRealizedSales
-                        ? f(entry.netProfit)
-                        : `${f(entry.unitMargin)}/u`}
-                    </span>
-                    <span className="rowina-mono text-[8px] text-zinc-500 uppercase shrink-0">
-                      {entry.product.category}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
+                    <div className="pt-2 border-t border-zinc-800/40 flex items-center justify-between gap-2 min-w-0">
+                      <span className="rowina-mono text-[9px] text-zinc-400 tabular-nums truncate">
+                        {entry.hasRealizedSales
+                          ? f(entry.netProfit)
+                          : `${f(entry.unitMargin)}/u`}
+                      </span>
+                      <span className="rowina-mono text-[8px] text-zinc-500 uppercase shrink-0 truncate max-w-[45%]">
+                        {entry.product.category}
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
           {/* Margin Heat Scale Legend */}

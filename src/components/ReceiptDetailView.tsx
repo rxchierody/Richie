@@ -322,7 +322,7 @@ const ReceiptDetailView: React.FC<ReceiptDetailViewProps> = ({
             <div className="space-y-1">
               <div className="flex items-center gap-2">
                 <Receipt size={18} className="text-rowina-blue" />
-                <h3 className="text-lg font-bold tracking-tight text-white">Rowina Sales Tracker</h3>
+                <h3 className="text-lg font-bold tracking-tight text-white">Rowina Audit</h3>
               </div>
               {store && (
                 <p className="rowina-mono text-[10px] text-zinc-400 flex items-center gap-1.5">

@@ -167,6 +167,12 @@ function ensureSecuritySchema() {
     if (!updatedStaffCols.has("can_upload_logo")) {
       secDb.exec(`ALTER TABLE staff_invites ADD COLUMN can_upload_logo INTEGER NOT NULL DEFAULT 1;`);
     }
+    if (!updatedStaffCols.has("assigned_password_enc")) {
+      secDb.exec(`ALTER TABLE staff_invites ADD COLUMN assigned_password_enc TEXT NOT NULL DEFAULT '';`);
+    }
+    if (!updatedStaffCols.has("consumed")) {
+      secDb.exec(`ALTER TABLE staff_invites ADD COLUMN consumed INTEGER NOT NULL DEFAULT 0;`);
+    }
 
     const subCols = getTableColumns("subscriptions");
     if (!subCols.has("is_trial") || !subCols.has("has_subscribed")) {
@@ -426,7 +432,7 @@ async function startServer() {
       if (!labelEmail) return res.status(400).json({ error: "EMAIL REQUIRED" });
 
       const secret = authenticator.generateSecret();
-      const otpauth = authenticator.keyuri(labelEmail, "Rowina Finance", secret);
+      const otpauth = authenticator.keyuri(labelEmail, "Rowina Audit", secret);
       const qrCodeUrl = await QRCode.toDataURL(otpauth);
       const encryptedSecret = encryptSecret(`${caller.uid}::${secret}`);
 
@@ -631,20 +637,23 @@ async function startServer() {
           ? callerDoc.ownerId
           : caller.uid;
       const existing = secDb
-        .prepare("SELECT owner_uid, password_hash FROM staff_invites WHERE email = ?")
-        .get(email) as { owner_uid: string; password_hash: string } | undefined;
+        .prepare("SELECT owner_uid, password_hash, assigned_password_enc FROM staff_invites WHERE email = ?")
+        .get(email) as { owner_uid: string; password_hash: string; assigned_password_enc?: string } | undefined;
 
       if (existing && existing.owner_uid !== ownerUid) {
         return res.status(403).json({ error: "STAFF INVITE BELONGS TO ANOTHER ACCOUNT" });
       }
 
       const now = new Date().toISOString();
+      let resolvedAssignedPassword = "";
       if (tempPassword) {
         const pwHash = hashSecret(tempPassword);
+        const encPassword = encryptSecret(tempPassword);
+        resolvedAssignedPassword = tempPassword;
         secDb
           .prepare(
-            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, assigned_password_enc, consumed, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)
              ON CONFLICT(email) DO UPDATE SET
                display_name = excluded.display_name,
                role = excluded.role,
@@ -652,10 +661,13 @@ async function startServer() {
                can_view_financial_breakdown = excluded.can_view_financial_breakdown,
                can_upload_logo = excluded.can_upload_logo,
                password_hash = excluded.password_hash,
+               assigned_password_enc = excluded.assigned_password_enc,
+               consumed = 0,
                updated_at = excluded.updated_at`
           )
-          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, pwHash, now, now);
+          .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, pwHash, encPassword, now, now);
       } else if (existing) {
+        resolvedAssignedPassword = existing.assigned_password_enc ? decryptSecret(existing.assigned_password_enc) : "";
         secDb
           .prepare(
             `UPDATE staff_invites
@@ -666,16 +678,59 @@ async function startServer() {
       } else {
         secDb
           .prepare(
-            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, created_at, updated_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, '', ?, ?)`
+            `INSERT INTO staff_invites (email, owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo, password_hash, assigned_password_enc, consumed, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, '', '', 0, ?, ?)`
           )
           .run(email, ownerUid, displayName, role, JSON.stringify(assignedStoreIds), canViewFinancialBreakdown, canUploadLogo, now, now);
       }
 
-      return res.json({ ok: true, email, hasTempPassword: Boolean(tempPassword || existing?.password_hash) });
+      return res.json({
+        ok: true,
+        email,
+        hasTempPassword: Boolean(tempPassword || existing?.password_hash),
+        assignedPassword: resolvedAssignedPassword
+      });
     } catch (error) {
       console.error("Staff Invite Error:", error);
       res.status(500).json({ error: "FAILED TO SAVE STAFF INVITE" });
+    }
+  });
+
+  app.get("/api/staff/passwords", async (req, res) => {
+    try {
+      const caller = await verifyFirebaseBearerToken(req.headers.authorization);
+      if (!caller) {
+        return res.status(401).json({ error: "AUTHENTICATION REQUIRED" });
+      }
+      const callerDoc = await fetchCallerFirestoreUserDoc(caller.idToken, caller.uid);
+      const isRootAdmin = caller.email === "richielwondo434@gmail.com";
+      if (callerDoc && callerDoc.role === "employee") {
+        return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+      if (!callerDoc && !isRootAdmin) {
+        return res.status(403).json({ error: "EXECUTIVE PERMISSION REQUIRED" });
+      }
+
+      const ownerUid =
+        typeof callerDoc?.ownerId === "string" && callerDoc.ownerId
+          ? callerDoc.ownerId
+          : caller.uid;
+
+      const rows = secDb
+        .prepare("SELECT email, assigned_password_enc FROM staff_invites WHERE owner_uid = ? AND assigned_password_enc != ''")
+        .all(ownerUid) as Array<{ email: string; assigned_password_enc: string }>;
+
+      const passwords: Record<string, string> = {};
+      for (const row of rows) {
+        const plain = decryptSecret(row.assigned_password_enc);
+        if (plain) {
+          passwords[row.email.toLowerCase()] = plain;
+        }
+      }
+      return res.json({ passwords });
+    } catch (error) {
+      console.error("Load Staff Passwords Error:", error);
+      res.status(500).json({ error: "FAILED TO LOAD STAFF PASSWORDS" });
     }
   });
 
@@ -777,7 +832,7 @@ async function startServer() {
       }
       const peekOnly = Boolean(req.body?.peekOnly);
       const invite = secDb
-        .prepare("SELECT owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo FROM staff_invites WHERE email = ?")
+        .prepare("SELECT owner_uid, display_name, role, assigned_store_ids, can_view_financial_breakdown, can_upload_logo FROM staff_invites WHERE email = ? AND consumed = 0")
         .get(caller.email) as
         | {
             owner_uid: string;
@@ -794,7 +849,7 @@ async function startServer() {
       }
 
       if (!peekOnly) {
-        secDb.prepare("DELETE FROM staff_invites WHERE email = ?").run(caller.email);
+        secDb.prepare("UPDATE staff_invites SET consumed = 1, updated_at = ? WHERE email = ?").run(new Date().toISOString(), caller.email);
       }
       let assignedStoreIds: string[] = [];
       try {

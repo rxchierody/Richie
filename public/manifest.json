@@ -1,7 +1,7 @@
 {
   "id": "/",
-  "name": "Rowina finance",
-  "short_name": "Rowina",
+  "name": "Rowina Audit",
+  "short_name": "Rowina Audit",
   "description": "Financial tracking and offline POS management for Rowina businesses.",
   "start_url": "/",
   "scope": "/",

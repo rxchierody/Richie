@@ -1,6 +1,7 @@
 import React from 'react';
 import { ArrowUpRight, ArrowDownRight } from 'lucide-react';
-import { cn, getAdaptiveFigureSize } from '../lib/utils';
+import { cn } from '../lib/utils';
+import { AdaptiveFigure } from './AdaptiveFigure';
 
 interface StatCardProps {
   label: string;
@@ -32,12 +33,15 @@ export const StatCard = ({
           {Math.abs(trend).toFixed(0)}%
         </div>
       </div>
-      <div className="mt-3 min-w-0">
-        <p className={cn(
-          getAdaptiveFigureSize(value, 'stat'),
-          "font-bold tracking-tight tabular-nums leading-tight break-words",
-          highlight === "emerald" ? "text-emerald-500" : highlight === "rose" ? "text-rose-500" : "text-white"
-        )}>{value}</p>
+      <div className="mt-3 min-w-0 w-full">
+        <AdaptiveFigure
+          text={value}
+          variant="stat"
+          className={cn(
+            "font-bold tracking-tight",
+            highlight === "emerald" ? "text-emerald-500" : highlight === "rose" ? "text-rose-500" : "text-white"
+          )}
+        />
       </div>
     </div>
   );

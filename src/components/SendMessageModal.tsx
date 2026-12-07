@@ -8,7 +8,7 @@ import {
   Phone,
   Users,
   CheckCircle2,
-  Loader2
+  ExternalLink
 } from 'lucide-react';
 import { Client } from '../types';
 import { cn } from '../lib/utils';
@@ -16,8 +16,8 @@ import {
   COUNTRY_CODE_OPTIONS,
   DebtReminderTone,
   SendChannel,
-  SendMessageResult,
-  confirmAndSendMessage,
+  buildSmsUrl,
+  buildWhatsAppUrl,
   normalizePhoneNumbers,
   sanitizeCountryCode
 } from '../lib/messaging';
@@ -39,7 +39,7 @@ interface SendMessageModalProps {
   payload: SendMessagePayload | null;
   clients: Client[];
   onClose: () => void;
-  onConfirmed?: (result: SendMessageResult) => void;
+  onSent?: (channel: SendChannel, recipient: string) => void;
 }
 
 const COUNTRY_STORAGE_KEY = 'rowina_default_country_code';
@@ -49,7 +49,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
   payload,
   clients,
   onClose,
-  onConfirmed
+  onSent
 }) => {
   const [phoneInput, setPhoneInput] = useState('');
   const [countryCode, setCountryCode] = useState<string>(() => {
@@ -63,9 +63,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
   const [messageText, setMessageText] = useState('');
   const [tone, setTone] = useState<DebtReminderTone>('friendly');
   const [copied, setCopied] = useState(false);
-  const [sendingChannel, setSendingChannel] = useState<SendChannel | null>(null);
-  const [sendError, setSendError] = useState<string | null>(null);
-  const [confirmedResult, setConfirmedResult] = useState<SendMessageResult | null>(null);
+  const [openedChannel, setOpenedChannel] = useState<{ channel: SendChannel; recipient: string } | null>(null);
 
   useEffect(() => {
     if (!isOpen || !payload) return;
@@ -73,9 +71,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
     setMessageText(payload.message);
     setTone('friendly');
     setCopied(false);
-    setSendingChannel(null);
-    setSendError(null);
-    setConfirmedResult(null);
+    setOpenedChannel(null);
   }, [isOpen, payload]);
 
   const handleCountryCodeChange = (nextCode: string) => {
@@ -102,6 +98,16 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
     [phoneInput, countryCode]
   );
 
+  const whatsappUrl = useMemo(
+    () => (normalized.isValid ? buildWhatsAppUrl(normalized.whatsappDigits, messageText) : ''),
+    [normalized, messageText]
+  );
+
+  const smsUrl = useMemo(
+    () => (normalized.isValid ? buildSmsUrl(normalized.smsTarget, messageText) : ''),
+    [normalized, messageText]
+  );
+
   if (!isOpen || !payload) return null;
 
   const handleCopy = async () => {
@@ -121,30 +127,10 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
     }
   };
 
-  const handleConfirmSend = async (channel: SendChannel) => {
-    if (!normalized.isValid || sendingChannel) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setSendError('You are offline. Reconnect to the internet to confirm WhatsApp or SMS messages.');
-      return;
-    }
-    setSendingChannel(channel);
-    setSendError(null);
-    try {
-      const result = await confirmAndSendMessage({
-        channel,
-        rawPhone: phoneInput,
-        defaultCountryCode: countryCode,
-        message: messageText,
-        recipientName: payload.recipientName,
-        mode: payload.mode
-      });
-      setConfirmedResult(result);
-      onConfirmed?.(result);
-    } catch (err) {
-      setSendError(err instanceof Error ? err.message : 'Failed to confirm message send.');
-    } finally {
-      setSendingChannel(null);
-    }
+  const handleLaunch = (channel: SendChannel) => {
+    if (!normalized.isValid) return;
+    setOpenedChannel({ channel, recipient: normalized.smsTarget });
+    onSent?.(channel, normalized.smsTarget);
   };
 
   const badgeLabel =
@@ -154,7 +140,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
         ? 'INVOICE PAYMENT REMINDER'
         : 'CLIENT DEBT REMINDER';
 
-  const canSend = normalized.isValid && messageText.trim().length > 0 && !sendingChannel;
+  const canSend = normalized.isValid && messageText.trim().length > 0;
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -229,7 +215,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
               value={phoneInput}
               onChange={e => {
                 setPhoneInput(e.target.value);
-                setConfirmedResult(null);
+                setOpenedChannel(null);
               }}
               className="sm:col-span-2 bg-rowina-black border border-zinc-800 rounded-2xl px-4 py-3.5 text-sm text-white focus:border-rowina-blue outline-none"
             />
@@ -248,7 +234,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
                     type="button"
                     onClick={() => {
                       setPhoneInput(c.phone);
-                      setConfirmedResult(null);
+                      setOpenedChannel(null);
                     }}
                     className={cn(
                       'px-2.5 py-1 rounded-full text-[9px] rowina-mono border transition-all cursor-pointer',
@@ -316,7 +302,7 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
             value={messageText}
             onChange={e => {
               setMessageText(e.target.value);
-              setConfirmedResult(null);
+              setOpenedChannel(null);
             }}
             className="w-full bg-rowina-black border border-zinc-800 rounded-2xl p-4 text-xs font-mono text-white leading-relaxed focus:border-rowina-blue outline-none resize-y"
           />
@@ -324,80 +310,61 @@ const SendMessageModal: React.FC<SendMessageModalProps> = ({
 
         {!normalized.isValid && (
           <p className="text-[10px] rowina-mono text-amber-400 bg-amber-500/10 border border-amber-500/20 rounded-xl px-3.5 py-2.5">
-            ENTER A VALID CUSTOMER PHONE NUMBER TO CONFIRM WHATSAPP OR SMS SEND.
+            ENTER A VALID CUSTOMER PHONE NUMBER TO SEND VIA WHATSAPP OR SMS.
           </p>
         )}
 
-        {sendError && (
-          <p className="text-[10px] rowina-mono text-rose-400 bg-rose-500/10 border border-rose-500/20 rounded-xl px-3.5 py-2.5">
-            {sendError}
-          </p>
-        )}
-
-        {confirmedResult && (
-          <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs rowina-mono uppercase">
-                <CheckCircle2 size={16} />
-                {confirmedResult.channel === 'whatsapp' ? 'WHATSAPP' : 'SMS'} MESSAGE CONFIRMED
-              </div>
-              <span className="rowina-mono text-[9px] text-emerald-500/80">
-                {confirmedResult.logId}
-              </span>
+        {openedChannel && (
+          <div className="bg-emerald-500/10 border border-emerald-500/30 rounded-2xl p-4 space-y-1">
+            <div className="flex items-center gap-2 text-emerald-400 font-bold text-xs rowina-mono uppercase">
+              <CheckCircle2 size={16} />
+              {openedChannel.channel === 'whatsapp' ? 'WHATSAPP' : 'SMS'} COMPOSER OPENED
             </div>
             <p className="text-[11px] text-zinc-300">
-              {confirmedResult.dispatched
-                ? `Sent to ${confirmedResult.recipient} via ${confirmedResult.provider === 'whatsapp_cloud' ? 'WhatsApp Cloud' : 'SMS Gateway'} without opening external apps.`
-                : `Confirmed in-app for ${confirmedResult.recipient} without opening WhatsApp or external apps.`}
+              Your message for {openedChannel.recipient} is pre-filled—press send in your {openedChannel.channel === 'whatsapp' ? 'WhatsApp' : 'Messages'} app to deliver it.
             </p>
           </div>
         )}
 
-        {/* Action Buttons */}
+        {/* Direct Send Action Buttons */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-          <button
-            type="button"
-            disabled={!canSend}
-            onClick={() => handleConfirmSend('whatsapp')}
-            className={cn(
-              'flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase transition-all',
-              canSend
-                ? 'bg-emerald-500 text-white hover:bg-emerald-600 shadow-lg shadow-emerald-500/20 cursor-pointer'
-                : 'bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-60'
-            )}
-          >
-            {sendingChannel === 'whatsapp' ? (
-              <>
-                <Loader2 size={16} className="animate-spin" /> CONFIRMING...
-              </>
-            ) : (
-              <>
-                <MessageCircle size={16} /> CONFIRM WHATSAPP
-              </>
-            )}
-          </button>
+          {canSend ? (
+            <a
+              href={whatsappUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              onClick={() => handleLaunch('whatsapp')}
+              className="flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase transition-all bg-emerald-500 text-white hover:bg-emerald-600 shadow-lg shadow-emerald-500/20 cursor-pointer"
+            >
+              <MessageCircle size={16} /> SEND WHATSAPP <ExternalLink size={12} />
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-60"
+            >
+              <MessageCircle size={16} /> SEND WHATSAPP
+            </button>
+          )}
 
-          <button
-            type="button"
-            disabled={!canSend}
-            onClick={() => handleConfirmSend('sms')}
-            className={cn(
-              'flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase transition-all',
-              canSend
-                ? 'bg-rowina-blue text-black hover:opacity-90 shadow-lg shadow-rowina-blue/20 cursor-pointer'
-                : 'bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-60'
-            )}
-          >
-            {sendingChannel === 'sms' ? (
-              <>
-                <Loader2 size={16} className="animate-spin" /> CONFIRMING...
-              </>
-            ) : (
-              <>
-                <MessageSquare size={16} /> CONFIRM SMS
-              </>
-            )}
-          </button>
+          {canSend ? (
+            <a
+              href={smsUrl}
+              onClick={() => handleLaunch('sms')}
+              className="flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase transition-all bg-rowina-blue text-black hover:opacity-90 shadow-lg shadow-rowina-blue/20 cursor-pointer"
+            >
+              <MessageSquare size={16} /> SEND SMS <ExternalLink size={12} />
+            </a>
+          ) : (
+            <button
+              type="button"
+              disabled
+              className="flex items-center justify-center gap-2 py-4 px-5 rounded-2xl font-bold rowina-mono text-[11px] tracking-widest uppercase bg-zinc-800 text-zinc-500 cursor-not-allowed opacity-60"
+            >
+              <MessageSquare size={16} /> SEND SMS
+            </button>
+          )}
         </div>
       </div>
     </div>
